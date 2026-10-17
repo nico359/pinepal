@@ -37,7 +37,7 @@ Also took some stuff from [Pinetime-Furios](https://github.com/jlclemmons/pineti
 
 ## AI Disclosure
 
-This application was built with the assistance of AI (GitHub Copilot CLI, Claude, DeepSeek, Kimi).
+This application was built with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi, and OpenCode with DeepSeek).
 
 ## Building
 

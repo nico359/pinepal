@@ -1,20 +1,20 @@
 [package]
 name = "pinepal"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 
 [dependencies]
-gettext-rs = { version = "0.7", features = ["gettext-system"] }
-gtk = { version = "0.9", package = "gtk4", features = ["gnome_47"] }
+gettext-rs = { version = "0.8", features = ["gettext-system"] }
+gtk = { version = "0.11", package = "gtk4", features = ["gnome_50"] }
 bluer = { version = "0.17", features = ["bluetoothd"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 futures = "0.3"
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json"] }
-zip = "2"
+reqwest = { version = "0.13", features = ["json", "query"] }
+zip = "9"
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1"
@@ -23,10 +23,11 @@ zbus = "5"
 
 [dependencies.adw]
 package = "libadwaita"
-version = "0.7"
-features = ["v1_6"]
+version = "0.9"
+features = ["v1_9"]
 
 [profile.release]
 strip = true
 lto = true
-opt-level = "s"
+codegen-units = 1
+opt-level = 3

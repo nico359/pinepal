@@ -277,8 +277,12 @@ impl PinepalApplication {
             .application_icon("io.github.nico359.pinepal")
             .developer_name("nico359")
             .version(VERSION)
-            .developers(vec!["nico359", "GitHub Copilot CLI (Claude, DeepSeek, Kimi)"])
-            .comments("Companion app for PineTime smartwatches running InfiniTime.\n\nBuilt with the assistance of AI (Mostly Claude, DeepSeek and Kimi inside GitHub Copilot CLI).")
+            .developers(vec![
+                "nico359",
+                "GitHub Copilot CLI (Claude, DeepSeek, Kimi)",
+                "OpenCode (DeepSeek)",
+            ])
+            .comments("Companion app for PineTime smartwatches running InfiniTime.\n\nBuilt with the assistance of AI (GitHub Copilot CLI with Claude, DeepSeek and Kimi, and OpenCode with DeepSeek).")
             .website("https://github.com/nico359/pinepal")
             .issue_url("https://github.com/nico359/pinepal/issues")
             .license_type(gtk::License::Gpl30)

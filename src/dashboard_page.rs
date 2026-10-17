@@ -104,7 +104,8 @@ mod imp {
 
 glib::wrapper! {
     pub struct PinepalDashboardPage(ObjectSubclass<imp::PinepalDashboardPage>)
-        @extends gtk::Widget, gtk::Box;
+        @extends gtk::Widget, gtk::Box,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 impl PinepalDashboardPage {

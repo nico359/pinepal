@@ -88,7 +88,7 @@ fn extract_zip(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut dat = None;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("reading DFU zip entry")?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(|e| anyhow::anyhow!(e))?.to_string();
         if name.ends_with(".bin") {
             let mut v = Vec::new();
             file.read_to_end(&mut v)?;

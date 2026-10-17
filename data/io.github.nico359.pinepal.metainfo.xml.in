@@ -20,11 +20,13 @@
   <url type="vcs-browser">https://github.com/nico359/pinepal</url>
   <url type="bugtracker">https://github.com/nico359/pinepal/issues</url>
 
+  <categories>
+    <category>Utility</category>
+    <category>Monitor</category>
+  </categories>
+
   <recommends>
     <display_length compare="ge">360</display_length>
-    <control>touch</control>
-    <control>keyboard</control>
-    <control>pointing</control>
   </recommends>
   <supports>
     <control>touch</control>
@@ -35,19 +37,19 @@
   <screenshots>
         <screenshot type="default">
             <caption>Dashboard</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/refs/heads/main/data/dashboard.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.0/data/dashboard.png</image>
         </screenshot>
         <screenshot>
             <caption>Searching</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/refs/heads/main/data/searching.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.0/data/searching.png</image>
         </screenshot>
         <screenshot>
             <caption>Bluetooth disabled</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/refs/heads/main/data/bluetoothdisabled.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.0/data/bluetoothdisabled.png</image>
         </screenshot>
         <screenshot>
             <caption>Mobile</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/refs/heads/main/data/mobile.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.0/data/mobile.png</image>
         </screenshot>
     </screenshots>
 
@@ -56,6 +58,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.6.1" date="2026-10-17">
+      <description translate="no">
+        <p>Runtime and dependency refresh.</p>
+        <ul>
+          <li>Updated to the GNOME 51 runtime</li>
+          <li>Refreshed Rust dependencies and optimized the release build</li>
+          <li>Improved AppStream metadata for software centers</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-08-31">
       <description translate="no">
         <p>Secure pairing and calls</p>
