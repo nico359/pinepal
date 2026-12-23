@@ -497,8 +497,9 @@ async fn ble_task(
                     user_disconnected = false;
                 }
                 Err(e) => {
+                    let err = e.to_string();
                     log::warn!("Connection attempt {} failed: {e}", attempts + 1);
-                    if e.to_string().contains("pairing failed") {
+                    if err.contains("pairing failed") {
                         // Pairing failed or was cancelled — don't silently fall
                         // through to an unbonded connection (unreliable on
                         // InfiniTime, and looks like pairing succeeded). Stop
@@ -510,20 +511,33 @@ async fn ble_task(
                         let _ = tx.send(BleEvent::Disconnected {
                             reason: "Pairing failed or cancelled".into(),
                         }).await;
+                    } else if is_bond_failure(&err) && device_is_paired(&adapter, addr).await {
+                        // BlueZ says the watch is bonded, but the watch rejects
+                        // our stored key (PIN or Key Missing) and the connection
+                        // is aborted locally during encryption. The only way out
+                        // is to drop the stale BlueZ pairing and pair fresh.
+                        // InfiniTime shows a passkey again on the next attempt.
+                        log::warn!(
+                            "Stored bond for {addr} was rejected by the watch — clearing stale pairing and re-pairing"
+                        );
+                        if let Err(rm_err) = adapter.remove_device(addr).await {
+                            log::warn!("Failed to remove stale BlueZ device {addr}: {rm_err}");
+                        }
+                        needs_rescan = true;
+                        attempts = 0;
                     } else {
                         attempts += 1;
+                        if err.contains("not present or removed") {
+                            needs_rescan = true;
+                        }
+                        // ponytail: BlueZ GATT cache poisoning — remove stale device object
+                        // so the next scan+connect gets a fresh service discovery.
+                        if err.contains("No characteristics found") {
+                            log::info!("Removing stale device object for {addr} to clear GATT cache");
+                            let _ = adapter.remove_device(addr).await;
+                            needs_rescan = true;
+                        }
                     }
-                    if e.to_string().contains("not present or removed") {
-                        needs_rescan = true;
-                    }
-                    // ponytail: BlueZ GATT cache poisoning — remove stale device object
-                    // so the next scan+connect gets a fresh service discovery.
-                    if e.to_string().contains("No characteristics found") {
-                        log::info!("Removing stale device object for {addr} to clear GATT cache");
-                        let _ = adapter.remove_device(addr).await;
-                        needs_rescan = true;
-                    }
-                    attempts += 1;
                 }
             }
             continue;
@@ -557,6 +571,23 @@ async fn ble_task(
                 return;
             }
         }
+    }
+}
+
+/// BlueZ errors raised when the watch rejects the stored LTK during encryption
+/// (HCI "PIN or Key Missing" / authentication failure). In that case the only
+/// recovery is to remove the stale phone-side bond and pair again.
+fn is_bond_failure(err: &str) -> bool {
+    err.contains("le-connection-abort-by-local")
+        || err.contains("PIN or Key Missing")
+        || err.contains("Authentication Failure")
+        || err.contains("authentication failure")
+}
+
+async fn device_is_paired(adapter: &Adapter, addr: Address) -> bool {
+    match adapter.device(addr) {
+        Ok(device) => device.is_paired().await.unwrap_or(false),
+        Err(_) => false,
     }
 }
 
