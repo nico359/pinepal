@@ -9,8 +9,7 @@ use bluer::gatt::local::{
     Application, ApplicationHandle, Characteristic, CharacteristicRead, Service,
 };
 use chrono::{Datelike, Local, Timelike};
-use futures::FutureExt;
-use futures::StreamExt;
+use futures::{FutureExt, Stream, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -108,6 +107,17 @@ const CONNECT_TIMEOUT_SECS: u64 = 15;
 
 const DEVICE_NAME: &str = "InfiniTime";
 
+/// Await the next adapter event, or stay pending if there is no event stream.
+async fn next_adapter_event<S>(events: &mut Option<S>) -> Option<AdapterEvent>
+where
+    S: Stream<Item = AdapterEvent> + Unpin,
+{
+    match events {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Waits until the Bluetooth adapter is powered on.
 /// Sends `BleEvent::BluetoothOff` while waiting so the UI can inform the user.
 /// Returns `false` if a shutdown command is received and the task should exit.
@@ -117,39 +127,38 @@ async fn wait_for_bluetooth_on(
     rx: &mut mpsc::Receiver<BleCommand>,
     emit_ready: bool,
 ) -> bool {
-    if adapter.is_powered().await.unwrap_or(true) {
-        return true;
+    match adapter.is_powered().await {
+        Ok(true) | Err(_) => return true,
+        Ok(false) => {}
     }
 
     log::warn!("Bluetooth is off — waiting for user to enable it");
     let _ = tx.send(BleEvent::BluetoothOff).await;
 
-    let events = match adapter.events().await {
-        Ok(e) => e,
+    let mut events = match adapter.events().await {
+        Ok(e) => Some(e),
         Err(e) => {
             log::error!("Cannot subscribe to adapter events: {e} — falling back to polling");
-            // Poll every 2 seconds as a fallback
-            loop {
-                sleep(Duration::from_secs(2)).await;
-                match adapter.is_powered().await {
-                    Ok(true) => {
-                        log::info!("Bluetooth turned on");
-                        if emit_ready {
-                            let _ = tx.send(BleEvent::BluetoothReady).await;
-                        }
-                        return true;
-                    }
-                    Ok(false) => {}
-                    Err(_) => return true, // can't tell, just proceed
-                }
-            }
+            None
         }
     };
 
-    tokio::pin!(events);
+    // Re-check after subscribing so we can't miss a power-on between the first
+    // check and signal subscription.
+    if adapter.is_powered().await.unwrap_or(false) {
+        log::info!("Bluetooth turned on");
+        if emit_ready {
+            let _ = tx.send(BleEvent::BluetoothReady).await;
+        }
+        return true;
+    }
+
+    let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
-            event = events.next() => {
+            event = next_adapter_event(&mut events) => {
                 match event {
                     Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(true))) => {
                         log::info!("Bluetooth turned on — resuming");
@@ -158,11 +167,20 @@ async fn wait_for_bluetooth_on(
                         }
                         return true;
                     }
+                    Some(_) => {}
                     None => {
-                        log::warn!("Adapter event stream ended while waiting for Bluetooth");
-                        return true;
+                        log::warn!("Adapter event stream ended while waiting for Bluetooth — falling back to polling");
+                        events = None;
                     }
-                    _ => {}
+                }
+            }
+            _ = poll.tick() => {
+                if adapter.is_powered().await.unwrap_or(false) {
+                    log::info!("Bluetooth turned on");
+                    if emit_ready {
+                        let _ = tx.send(BleEvent::BluetoothReady).await;
+                    }
+                    return true;
                 }
             }
             cmd = rx.recv() => {
@@ -173,6 +191,54 @@ async fn wait_for_bluetooth_on(
             }
         }
     }
+}
+
+async fn wait_reconnect_delay(
+    adapter: &Adapter,
+    delay_secs: u64,
+    rx: &mut mpsc::Receiver<BleCommand>,
+) -> ReconnectWait {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(delay_secs);
+    let mut events = match adapter.events().await {
+        Ok(e) => Some(e),
+        Err(e) => {
+            log::warn!("Cannot subscribe to adapter events during reconnect wait: {e}");
+            None
+        }
+    };
+    if !adapter.is_powered().await.unwrap_or(true) {
+        return ReconnectWait::BluetoothOff;
+    }
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return ReconnectWait::Elapsed,
+            cmd = rx.recv() => match cmd {
+                Some(BleCommand::Disconnect) => return ReconnectWait::Disconnect,
+                Some(BleCommand::StartScan) => return ReconnectWait::StartScan,
+                Some(BleCommand::Connect(addr)) => return ReconnectWait::Connect(addr),
+                Some(BleCommand::Shutdown) | None => return ReconnectWait::Shutdown,
+                Some(_) => {}
+            },
+            evt = next_adapter_event(&mut events) => {
+                match evt {
+                    Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))) => {
+                        return ReconnectWait::BluetoothOff;
+                    }
+                    Some(_) => {}
+                    None => events = None,
+                }
+            }
+        }
+    }
+}
+
+enum ReconnectWait {
+    Elapsed,
+    BluetoothOff,
+    Disconnect,
+    StartScan,
+    Connect(Address),
+    Shutdown,
 }
 
 /// Events sent from BLE manager to the UI.
@@ -413,50 +479,76 @@ async fn ble_task(
     loop {
         // If we should auto-reconnect, do so after backoff
         if let (Some(addr), false) = (auto_addr, user_disconnected) {
+            // Pause the entire reconnect state machine while Bluetooth is off.
+            // Do this before emitting Reconnecting so the UI keeps showing the
+            // Bluetooth-off screen and no connection attempts happen.
+            if !adapter.is_powered().await.unwrap_or(true) {
+                log::warn!("Bluetooth is off — pausing reconnect attempts for {addr}");
+                attempts = 0;
+                bond_reject_streak = 0;
+                // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
+                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                    return;
+                }
+            }
+
             if attempts > 0 {
                 let delay = reconnect_delay(attempts);
                 log::info!("Reconnect attempt {attempts} — waiting {delay}s before retrying {addr}");
                 let _ = tx.send(BleEvent::Reconnecting { attempt: attempts, delay_secs: delay }).await;
-                // Wait for delay OR a user command
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(delay)) => {
+                match wait_reconnect_delay(&adapter, delay, &mut rx).await {
+                    ReconnectWait::Elapsed => {
                         log::debug!("Reconnect backoff elapsed, proceeding");
                     }
-                    Some(cmd) = rx.recv() => {
-                        match cmd {
-                            BleCommand::Disconnect => {
-                                log::info!("User cancelled reconnect");
-                                auto_addr = None;
-                                user_disconnected = true;
-                                attempts = 0;
-                                needs_rescan = false;
-                                let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
-                                continue;
-                            }
-                            BleCommand::StartScan => {
-                                log::info!("User requested device scan, cancelling reconnect");
-                                auto_addr = None;
-                                user_disconnected = true;
-                                attempts = 0;
-                                needs_rescan = false;
-                                let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
-                                continue;
-                            }
-                            BleCommand::Shutdown => {
-                                log::info!("BLE task shutting down during reconnect wait");
-                                return;
-                            }
-                            BleCommand::Connect(new_addr) => {
-                                log::info!("User requested new device {new_addr} during reconnect wait");
-                                auto_addr = Some(new_addr);
-                                attempts = 0;
-                                needs_rescan = false;
-                                user_disconnected = false;
-                                continue;
-                            }
-                            _ => {}
+                    ReconnectWait::BluetoothOff => {
+                        log::warn!("Bluetooth turned off during reconnect wait — pausing");
+                        attempts = 0;
+                        bond_reject_streak = 0;
+                        // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
+                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                            return;
                         }
                     }
+                    ReconnectWait::Disconnect => {
+                        log::info!("User cancelled reconnect");
+                        auto_addr = None;
+                        user_disconnected = true;
+                        attempts = 0;
+                        needs_rescan = false;
+                        let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
+                        continue;
+                    }
+                    ReconnectWait::StartScan => {
+                        log::info!("User requested device scan, cancelling reconnect");
+                        auto_addr = None;
+                        user_disconnected = true;
+                        attempts = 0;
+                        needs_rescan = false;
+                        let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
+                        continue;
+                    }
+                    ReconnectWait::Shutdown => {
+                        log::info!("BLE task shutting down during reconnect wait");
+                        return;
+                    }
+                    ReconnectWait::Connect(new_addr) => {
+                        log::info!("User requested new device {new_addr} during reconnect wait");
+                        auto_addr = Some(new_addr);
+                        attempts = 0;
+                        needs_rescan = false;
+                        user_disconnected = false;
+                        continue;
+                    }
+                }
+            }
+
+            // Re-check right before scanning/connecting (covers power-off races).
+            // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
+            if !adapter.is_powered().await.unwrap_or(true) {
+                attempts = 0;
+                bond_reject_streak = 0;
+                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                    return;
                 }
             }
 
@@ -466,12 +558,6 @@ async fn ble_task(
                 log::info!("BlueZ dropped device object for {addr} — rescanning to refresh cache");
                 let _ = do_scan(&adapter, &tx).await;
                 needs_rescan = false;
-            }
-
-            // If Bluetooth was turned off, wait for it to come back before connecting.
-            // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
-            if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
-                return;
             }
 
             log::info!("Connecting to {addr} (attempt {})", attempts + 1);
@@ -491,6 +577,11 @@ async fn ble_task(
                 Ok(DisconnectReason::Shutdown) => {
                     log::info!("BLE task shutting down");
                     return;
+                }
+                Ok(DisconnectReason::BluetoothOff) => {
+                    log::info!("Connection attempt paused: Bluetooth turned off");
+                    attempts = 0;
+                    bond_reject_streak = 0;
                 }
                 Ok(DisconnectReason::NewDevice(new_addr)) => {
                     log::info!("Switching to new device {new_addr}");
@@ -558,32 +649,58 @@ async fn ble_task(
             continue;
         }
 
-        // Idle — wait for a command
+        // Idle — wait for a command or Bluetooth being turned off
         log::debug!("BLE task idle, waiting for command");
-        match rx.recv().await {
-            Some(BleCommand::StartScan) => {
-                log::info!("Starting BLE scan");
-                let _ = tx.send(BleEvent::Scanning).await;
-                if let Err(e) = do_scan(&adapter, &tx).await {
-                    log::error!("Scan error: {e}");
-                    let _ = tx.send(BleEvent::Error(format!("Scan error: {e}"))).await;
+        let mut idle_events = adapter.events().await.ok();
+        tokio::select! {
+            evt = next_adapter_event(&mut idle_events) => {
+                match evt {
+                    Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))) => {
+                        log::warn!("Bluetooth turned off while idle");
+                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true).await {
+                            return;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Event stream unavailable/ended — avoid spinning.
+                        sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
-            Some(BleCommand::Connect(addr)) => {
-                log::info!("User requested connect to {addr}");
-                auto_addr = Some(addr);
-                attempts = 0;
-                needs_rescan = false;
-                user_disconnected = false;
-            }
-            Some(BleCommand::Shutdown) => {
-                log::info!("BLE task received shutdown");
-                return;
-            }
-            Some(_) => {}
-            None => {
-                log::warn!("BLE command channel closed, task exiting");
-                return;
+            cmd = rx.recv() => {
+                match cmd {
+                    Some(BleCommand::StartScan) => {
+                        if !adapter.is_powered().await.unwrap_or(true) {
+                            if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true).await {
+                                return;
+                            }
+                        } else {
+                            log::info!("Starting BLE scan");
+                            let _ = tx.send(BleEvent::Scanning).await;
+                            if let Err(e) = do_scan(&adapter, &tx).await {
+                                log::error!("Scan error: {e}");
+                                let _ = tx.send(BleEvent::Error(format!("Scan error: {e}"))).await;
+                            }
+                        }
+                    }
+                    Some(BleCommand::Connect(addr)) => {
+                        log::info!("User requested connect to {addr}");
+                        auto_addr = Some(addr);
+                        attempts = 0;
+                        needs_rescan = false;
+                        user_disconnected = false;
+                    }
+                    Some(BleCommand::Shutdown) => {
+                        log::info!("BLE task received shutdown");
+                        return;
+                    }
+                    Some(_) => {}
+                    None => {
+                        log::warn!("BLE command channel closed, task exiting");
+                        return;
+                    }
+                }
             }
         }
     }
@@ -630,6 +747,7 @@ fn reconnect_delay(attempts: u32) -> u64 {
 enum DisconnectReason {
     UserRequested,
     Shutdown,
+    BluetoothOff,
     NewDevice(Address),
 }
 
@@ -685,6 +803,7 @@ async fn do_connect(
 
     // Subscribe to adapter events early so we detect BT being turned off.
     let mut adapter_events = adapter.events().await?;
+    let mut adapter_events_closed = false;
 
     // InfiniTime needs a bonded (encrypted) link to reconnect reliably; an
     // unbonded GATT connection drops out. Pair first if we have no bond —
@@ -718,6 +837,17 @@ async fn do_connect(
                     )) => saw_connected = true,
                     Some(_) => {}
                     None => prop_stream_closed = true,
+                }
+            }
+            evt = adapter_events.next(), if !adapter_events_closed => {
+                match evt {
+                    Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))) => {
+                        log::warn!("Bluetooth turned off while connecting to {addr}");
+                        let _ = tx.send(BleEvent::BluetoothOff).await;
+                        return Ok(DisconnectReason::BluetoothOff);
+                    }
+                    Some(_) => {}
+                    None => adapter_events_closed = true,
                 }
             }
             Some(cmd) = rx.recv() => {
