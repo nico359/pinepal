@@ -408,6 +408,7 @@ async fn ble_task(
     let mut attempts: u32 = 0;
     let mut user_disconnected = false;
     let mut needs_rescan = false;
+    let mut bond_reject_streak: u32 = 0;
 
     loop {
         // If we should auto-reconnect, do so after backoff
@@ -485,6 +486,7 @@ async fn ble_task(
                     auto_addr = None;
                     user_disconnected = true;
                     attempts = 0;
+                    bond_reject_streak = 0;
                 }
                 Ok(DisconnectReason::Shutdown) => {
                     log::info!("BLE task shutting down");
@@ -495,6 +497,7 @@ async fn ble_task(
                     auto_addr = Some(new_addr);
                     attempts = 0;
                     user_disconnected = false;
+                    bond_reject_streak = 0;
                 }
                 Err(e) => {
                     let err = e.to_string();
@@ -508,24 +511,36 @@ async fn ble_task(
                         auto_addr = None;
                         user_disconnected = true;
                         attempts = 0;
+                        bond_reject_streak = 0;
                         let _ = tx.send(BleEvent::Disconnected {
                             reason: "Pairing failed or cancelled".into(),
                         }).await;
-                    } else if is_bond_failure(&err) && device_is_paired(&adapter, addr).await {
-                        // BlueZ says the watch is bonded, but the watch rejects
-                        // our stored key (PIN or Key Missing) and the connection
-                        // is aborted locally during encryption. The only way out
-                        // is to drop the stale BlueZ pairing and pair fresh.
-                        // InfiniTime shows a passkey again on the next attempt.
-                        log::warn!(
-                            "Stored bond for {addr} was rejected by the watch — clearing stale pairing and re-pairing"
-                        );
-                        if let Err(rm_err) = adapter.remove_device(addr).await {
-                            log::warn!("Failed to remove stale BlueZ device {addr}: {rm_err}");
+                    } else if e.downcast_ref::<BondRejectedError>().is_some()
+                        && device_is_paired(&adapter, addr).await
+                    {
+                        // BlueZ says the watch is bonded, but the watch rejected
+                        // our stored key during encryption. Require two in a row:
+                        // a single ACL connect + drop can also happen at the edge
+                        // of range, and must not cost the user their bond.
+                        bond_reject_streak += 1;
+                        if bond_reject_streak >= 2 {
+                            log::warn!(
+                                "Stored bond for {addr} was rejected by the watch twice — clearing stale pairing and re-pairing"
+                            );
+                            if let Err(rm_err) = adapter.remove_device(addr).await {
+                                log::warn!("Failed to remove stale BlueZ device {addr}: {rm_err}");
+                            }
+                            needs_rescan = true;
+                            attempts = 0;
+                            bond_reject_streak = 0;
+                        } else {
+                            log::warn!(
+                                "Watch rejected stored bond for {addr} ({bond_reject_streak}/2) — retrying before clearing pairing"
+                            );
+                            attempts += 1;
                         }
-                        needs_rescan = true;
-                        attempts = 0;
                     } else {
+                        bond_reject_streak = 0;
                         attempts += 1;
                         if err.contains("not present or removed") {
                             needs_rescan = true;
@@ -573,6 +588,21 @@ async fn ble_task(
         }
     }
 }
+
+/// Indicates that a connection was actually established and then failed with a
+/// BlueZ error that can mean the watch rejected the stored LTK. This is separate
+/// from a plain `le-connection-abort-by-local`, which BlueZ also returns when no
+/// advertising report was seen at all (watch out of range).
+#[derive(Debug)]
+struct BondRejectedError(String);
+
+impl std::fmt::Display for BondRejectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BondRejectedError {}
 
 /// BlueZ errors raised when the watch rejects the stored LTK during encryption
 /// (HCI "PIN or Key Missing" / authentication failure). In that case the only
@@ -668,12 +698,28 @@ async fn do_connect(
 
     log::info!("Initiating connection to {addr} (timeout {}s)", CONNECT_TIMEOUT_SECS);
 
+    // Track Connected property changes while connecting: stale-bond failures
+    // briefly establish a link before encryption is rejected, whereas an
+    // out-of-range attempt never reports Connected=true.
+    let mut prop_stream = device.events().await?;
+    let mut saw_connected = false;
+    let mut prop_stream_closed = false;
+
     // Connect with timeout, cancellable by Disconnect/Shutdown commands.
     let connect_fut = timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), device.connect());
     tokio::pin!(connect_fut);
     let connect_result = loop {
         tokio::select! {
             result = &mut connect_fut => break result,
+            evt = prop_stream.next(), if !prop_stream_closed => {
+                match evt {
+                    Some(bluer::DeviceEvent::PropertyChanged(
+                        bluer::DeviceProperty::Connected(true)
+                    )) => saw_connected = true,
+                    Some(_) => {}
+                    None => prop_stream_closed = true,
+                }
+            }
             Some(cmd) = rx.recv() => {
                 match cmd {
                     BleCommand::Disconnect => {
@@ -702,6 +748,24 @@ async fn do_connect(
         }
         Ok(Err(e)) => {
             log::warn!("Connection to {addr} failed: {e}");
+            let msg = e.to_string();
+            if !saw_connected && !prop_stream_closed {
+                // The PropertiesChanged signal can race the Connect error reply.
+                loop {
+                    match timeout(Duration::from_millis(100), prop_stream.next()).await {
+                        Ok(Some(bluer::DeviceEvent::PropertyChanged(
+                            bluer::DeviceProperty::Connected(true)
+                        ))) => {
+                            saw_connected = true;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+            if saw_connected && is_bond_failure(&msg) {
+                return Err(BondRejectedError(format!("Connection failed: {e}")).into());
+            }
             return Err(anyhow!("Connection failed: {e}"));
         }
         Ok(Ok(())) => {
@@ -805,10 +869,6 @@ async fn do_connect(
         } else { None };
 
     let alert_chr = chars.get(&CHR_NEW_ALERT).cloned();
-
-    log::debug!("Subscribing to device property events on {addr}");
-    // Monitor device for disconnect
-    let mut prop_stream = device.events().await?;
 
     // Poll the link directly too — BlueZ property-change events aren't always
     // delivered, and missing a disconnect would wedge us "connected" (writes
