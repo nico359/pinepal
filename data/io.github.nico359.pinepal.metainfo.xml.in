@@ -37,19 +37,19 @@
   <screenshots>
         <screenshot type="default">
             <caption>Dashboard</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.3/data/dashboard.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.4/data/dashboard.png</image>
         </screenshot>
         <screenshot>
             <caption>Searching</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.3/data/searching.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.4/data/searching.png</image>
         </screenshot>
         <screenshot>
             <caption>Bluetooth disabled</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.3/data/bluetoothdisabled.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.4/data/bluetoothdisabled.png</image>
         </screenshot>
         <screenshot>
             <caption>Mobile</caption>
-            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.3/data/mobile.png</image>
+            <image>https://raw.githubusercontent.com/nico359/pinepal/v0.6.4/data/mobile.png</image>
         </screenshot>
     </screenshots>
 
@@ -58,6 +58,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.6.5" date="2026-12-24">
+      <description translate="no">
+        <p>Reliability and battery life improvements.</p>
+        <ul>
+          <li>Going out of range no longer clears the Bluetooth pairing or triggers a re-pair prompt</li>
+          <li>Commands sent while Bluetooth is off are preserved, and scanning resumes when Bluetooth turns back on</li>
+          <li>Reduced background battery usage with event-driven UI updates, gentler reconnection health checks, throttled step history writes and cached weather refreshes</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.4" date="2026-12-23">
       <description translate="no">
         <p>Improved Bluetooth-off handling.</p>
