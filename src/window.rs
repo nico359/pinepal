@@ -5,8 +5,9 @@ use adw::subclass::prelude::*;
 use futures::StreamExt;
 use gettextrs::gettext;
 use gtk::{gio, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::ble_manager::{BleCommand, BleEvent, BleHandle, MediaPlayerEvent};
 use crate::dashboard_page::PinepalDashboardPage;
@@ -14,7 +15,7 @@ use crate::devices_page::PinepalDevicesPage;
 use crate::mpris;
 use crate::step_db::StepDb;
 use crate::updater::{self, LatestRelease};
-use crate::weather::{self, Location};
+use crate::weather::{self, Location, WeatherData};
 use bluer::Address;
 
 /// Firmware update-check results delivered back to the glib main loop.
@@ -27,11 +28,15 @@ pub enum UpdateUiEvent {
 /// Weather results delivered from the tokio task back to the glib main loop.
 pub enum WeatherUiEvent {
     Updated(String),
+    Fetched { location: Location, data: WeatherData },
     Error(String),
     /// A geocode succeeded; the glib thread should (re)start the refresh loop
     /// (it owns the !Send GTK/BLE handles, so this can't be done from tokio).
     LocationResolved(Location),
 }
+
+const STEP_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 mod imp {
     use super::*;
@@ -59,7 +64,11 @@ mod imp {
         pub mpris_control: RefCell<Option<tokio::task::JoinHandle<()>>>,
         pub weather_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
         pub weather_tx: RefCell<Option<tokio::sync::mpsc::Sender<WeatherUiEvent>>>,
+        pub weather_cache: RefCell<Option<(Location, Instant, WeatherData)>>,
         pub update_tx: RefCell<Option<tokio::sync::mpsc::Sender<UpdateUiEvent>>>,
+        pub pending_steps: RefCell<Option<(chrono::NaiveDate, u32)>>,
+        pub last_step_persist: Cell<Option<Instant>>,
+        pub step_flush_scheduled: Cell<bool>,
     }
 
     impl Default for PinepalWindow {
@@ -79,7 +88,11 @@ mod imp {
                 mpris_control: RefCell::new(None),
                 weather_task: RefCell::new(None),
                 weather_tx: RefCell::new(None),
+                weather_cache: RefCell::new(None),
                 update_tx: RefCell::new(None),
+                pending_steps: RefCell::new(None),
+                last_step_persist: Cell::new(None),
+                step_flush_scheduled: Cell::new(false),
             }
         }
     }
@@ -108,6 +121,7 @@ mod imp {
             obj.setup_back_button();
             obj.setup_background_mode();
             obj.setup_find_devices_action();
+            obj.setup_visibility_refresh();
         }
     }
     impl WidgetImpl for PinepalWindow {}
@@ -221,6 +235,7 @@ impl PinepalWindow {
 
     pub fn shutdown(&self) {
         self.set_hide_on_close(false);
+        self.flush_steps();
 
         if let Some(ref ble) = *self.imp().ble_handle.borrow() {
             ble.send(BleCommand::Shutdown);
@@ -282,16 +297,27 @@ impl PinepalWindow {
                 if let Some(ref dash) = *imp.dashboard_page.borrow() {
                     dash.set_steps(steps);
                 }
-                // Save to database
-                if let Some(ref db) = *imp.step_db.borrow() {
-                    let today = chrono::Local::now().date_naive();
-                    if let Err(e) = db.upsert_steps(&today, steps) {
-                        log::error!("Failed to save steps: {e}");
-                    }
-                }
-                // Refresh chart
-                if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                    dash.refresh_chart();
+                let today = chrono::Local::now().date_naive();
+                *imp.pending_steps.borrow_mut() = Some((today, steps));
+
+                let due = imp
+                    .last_step_persist
+                    .get()
+                    .map_or(true, |last| last.elapsed() >= STEP_PERSIST_INTERVAL);
+                if due {
+                    self.flush_steps();
+                } else if !imp.step_flush_scheduled.get() {
+                    imp.step_flush_scheduled.set(true);
+                    let window = self.downgrade();
+                    glib::timeout_add_seconds_local_once(
+                        STEP_PERSIST_INTERVAL.as_secs() as u32,
+                        move || {
+                            if let Some(window) = window.upgrade() {
+                                window.imp().step_flush_scheduled.set(false);
+                                window.flush_steps();
+                            }
+                        },
+                    );
                 }
             }
             BleEvent::Error(msg) => {
@@ -338,6 +364,24 @@ impl PinepalWindow {
             }
             BleEvent::PasskeyRequested => {
                 self.show_passkey_dialog();
+            }
+        }
+    }
+
+    fn flush_steps(&self) {
+        let imp = self.imp();
+        let Some((date, steps)) = imp.pending_steps.borrow_mut().take() else {
+            return;
+        };
+        if let Some(ref db) = *imp.step_db.borrow() {
+            if let Err(e) = db.upsert_steps(&date, steps) {
+                log::error!("Failed to save steps: {e}");
+            }
+        }
+        imp.last_step_persist.set(Some(Instant::now()));
+        if self.is_visible() {
+            if let Some(ref dash) = *imp.dashboard_page.borrow() {
+                dash.refresh_chart();
             }
         }
     }
@@ -498,6 +542,14 @@ impl PinepalWindow {
                 let imp = window.imp();
                 match event {
                     WeatherUiEvent::Updated(summary) => {
+                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
+                            dash.set_weather(&summary);
+                        }
+                    }
+                    WeatherUiEvent::Fetched { location, data } => {
+                        let summary = data.summary();
+                        *imp.weather_cache.borrow_mut() =
+                            Some((location, Instant::now(), data));
                         if let Some(ref dash) = *imp.dashboard_page.borrow() {
                             dash.set_weather(&summary);
                         }
@@ -663,6 +715,7 @@ impl PinepalWindow {
     }
 
     fn show_devices(&self) {
+        self.flush_steps();
         self.stop_mpris_tasks();
         self.stop_weather_task();
         let imp = self.imp();
@@ -683,6 +736,7 @@ impl PinepalWindow {
     /// Used when the connection was lost unexpectedly — the BLE manager's own
     /// reconnect loop is already running and must not be interrupted.
     fn show_devices_no_scan(&self) {
+        self.flush_steps();
         self.stop_mpris_tasks();
         self.stop_weather_task();
         let imp = self.imp();
@@ -700,6 +754,19 @@ impl PinepalWindow {
         self.imp().back_button.connect_clicked(move |_| {
             if let Some(ref ble) = *window.imp().ble_handle.borrow() {
                 ble.send(BleCommand::Disconnect);
+            }
+        });
+    }
+
+    /// While hidden, skip step-chart redraws; refresh (and flush pending step
+    /// writes) when the window becomes visible again.
+    fn setup_visibility_refresh(&self) {
+        self.connect_visible_notify(move |window| {
+            if window.is_visible() {
+                window.flush_steps();
+                if let Some(ref dash) = *window.imp().dashboard_page.borrow() {
+                    dash.refresh_chart();
+                }
             }
         });
     }
@@ -784,27 +851,51 @@ impl PinepalWindow {
         });
     }
 
-    /// Fetch weather for `loc` immediately, push it to the watch, and repeat
-    /// every 30 minutes for as long as this task runs (aborted on disconnect).
+    /// Fetch weather for `loc`, push it to the watch, and repeat every 30
+    /// minutes for as long as this task runs (aborted on disconnect). Reopening
+    /// the dashboard reuses a fresh cached fetch instead of waking the network.
     fn start_weather_refresh(&self, loc: Location) {
         self.stop_weather_task();
         let Some(rt) = self.imp().tokio_rt.borrow().clone() else { return };
         let Some(ble) = self.imp().ble_handle.borrow().clone() else { return };
         let Some(tx) = self.imp().weather_tx.borrow().clone() else { return };
 
+        let cached = self.imp().weather_cache.borrow().as_ref().and_then(
+            |(cached_loc, fetched_at, data)| {
+                if *cached_loc == loc && fetched_at.elapsed() < WEATHER_REFRESH_INTERVAL {
+                    Some((*fetched_at, data.clone()))
+                } else {
+                    None
+                }
+            },
+        );
+
+        let initial_delay = if let Some((fetched_at, data)) = cached {
+            ble.send(BleCommand::SendWeather(data.clone()));
+            let _ = tx.try_send(WeatherUiEvent::Updated(data.summary()));
+            WEATHER_REFRESH_INTERVAL.saturating_sub(fetched_at.elapsed())
+        } else {
+            Duration::ZERO
+        };
+
         let task = rt.spawn(async move {
+            if !initial_delay.is_zero() {
+                tokio::time::sleep(initial_delay).await;
+            }
             loop {
                 match weather::fetch(&loc).await {
                     Ok(data) => {
                         ble.send(BleCommand::SendWeather(data.clone()));
-                        let _ = tx.send(WeatherUiEvent::Updated(data.summary())).await;
+                        let _ = tx
+                            .send(WeatherUiEvent::Fetched { location: loc.clone(), data })
+                            .await;
                     }
                     Err(e) => {
                         log::warn!("Weather fetch failed: {e:#}");
                         let _ = tx.send(WeatherUiEvent::Error(e.to_string())).await;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+                tokio::time::sleep(WEATHER_REFRESH_INTERVAL).await;
             }
         });
         self.imp().weather_task.replace(Some(task));
