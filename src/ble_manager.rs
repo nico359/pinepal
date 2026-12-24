@@ -10,7 +10,8 @@ use bluer::gatt::local::{
 };
 use chrono::{Datelike, Local, Timelike};
 use futures::{FutureExt, Stream, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, Duration};
@@ -118,6 +119,60 @@ where
     }
 }
 
+type BluezSignalStream = Pin<Box<dyn Stream<Item = zbus::Message> + Send>>;
+
+async fn next_bluez_signal(stream: &mut Option<BluezSignalStream>) -> Option<zbus::Message> {
+    match stream.as_mut() {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Subscribe to BlueZ's Device1.Disconnected signal for this device. The signal
+/// carries the actual disconnect reason (Authentication, Timeout, Local, ...),
+/// which is much more reliable than guessing from the generic Connect error.
+async fn watch_device_disconnected(
+    system_bus: Option<&zbus::Connection>,
+    adapter_name: &str,
+    addr: Address,
+) -> Option<BluezSignalStream> {
+    let conn = system_bus?;
+    let path = format!(
+        "/org/bluez/{}/dev_{}",
+        adapter_name,
+        addr.to_string().replace(':', "_")
+    );
+    let proxy = match zbus::Proxy::new(conn, "org.bluez", path.as_str(), "org.bluez.Device1").await {
+        Ok(p) => p,
+        Err(e) => {
+            log::debug!("Cannot watch BlueZ Disconnected signal for {addr}: {e}");
+            return None;
+        }
+    };
+    match proxy.receive_signal("Disconnected").await {
+        Ok(stream) => {
+            log::debug!("Watching BlueZ Disconnected reason for {addr}");
+            Some(Box::pin(stream) as BluezSignalStream)
+        }
+        Err(e) => {
+            log::debug!("Cannot subscribe to BlueZ Disconnected signal for {addr}: {e}");
+            None
+        }
+    }
+}
+
+fn note_disconnected_signal(msg: &zbus::Message, addr: Address, auth_failure: &mut bool) {
+    match msg.body().deserialize::<(String, String)>() {
+        Ok((reason, detail)) => {
+            log::debug!("BlueZ Disconnected for {addr}: {reason} ({detail})");
+            if reason == "org.bluez.Reason.Authentication" {
+                *auth_failure = true;
+            }
+        }
+        Err(e) => log::debug!("Could not parse BlueZ Disconnected signal for {addr}: {e}"),
+    }
+}
+
 /// Waits until the Bluetooth adapter is powered on.
 /// Sends `BleEvent::BluetoothOff` while waiting so the UI can inform the user.
 /// Returns `false` if a shutdown command is received and the task should exit.
@@ -126,6 +181,7 @@ async fn wait_for_bluetooth_on(
     tx: &mpsc::Sender<BleEvent>,
     rx: &mut mpsc::Receiver<BleCommand>,
     emit_ready: bool,
+    pending_cmds: &mut VecDeque<BleCommand>,
 ) -> bool {
     match adapter.is_powered().await {
         Ok(true) | Err(_) => return true,
@@ -186,7 +242,7 @@ async fn wait_for_bluetooth_on(
             cmd = rx.recv() => {
                 match cmd {
                     Some(BleCommand::Shutdown) | None => return false,
-                    _ => {}
+                    Some(cmd) => pending_cmds.push_back(cmd),
                 }
             }
         }
@@ -438,8 +494,20 @@ async fn ble_task(
         }
     };
 
+    // Used to observe BlueZ's Device1.Disconnected reason (e.g.
+    // org.bluez.Reason.Authentication) for diagnosing rejected bonds.
+    let system_bus = match zbus::Connection::system().await {
+        Ok(conn) => Some(conn),
+        Err(e) => {
+            log::warn!("Cannot connect to system bus for BlueZ disconnect reasons: {e}");
+            None
+        }
+    };
+
+    let mut pending_cmds: VecDeque<BleCommand> = VecDeque::new();
+
     // Wait for Bluetooth to be powered on before proceeding.
-    if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true).await {
+    if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true, &mut pending_cmds).await {
         return; // shutdown requested while waiting
     }
     log::info!("Adapter is powered on");
@@ -477,6 +545,53 @@ async fn ble_task(
     let mut bond_reject_streak: u32 = 0;
 
     loop {
+        // Commands received while we were waiting for Bluetooth to be turned
+        // on were queued instead of dropped, so apply them now.
+        while let Some(cmd) = pending_cmds.pop_front() {
+            match cmd {
+                BleCommand::Shutdown => {
+                    log::info!("BLE task received shutdown while waiting for Bluetooth");
+                    return;
+                }
+                BleCommand::Connect(addr) => {
+                    log::info!("User requested connect to {addr} (queued while Bluetooth off)");
+                    auto_addr = Some(addr);
+                    attempts = 0;
+                    needs_rescan = false;
+                    user_disconnected = false;
+                    bond_reject_streak = 0;
+                }
+                BleCommand::Disconnect => {
+                    if auto_addr.is_some() {
+                        log::info!("User cancelled reconnect (queued while Bluetooth off)");
+                        auto_addr = None;
+                        user_disconnected = true;
+                        attempts = 0;
+                        needs_rescan = false;
+                        bond_reject_streak = 0;
+                        let _ = tx
+                            .send(BleEvent::Disconnected { reason: "User cancelled".into() })
+                            .await;
+                    }
+                }
+                BleCommand::StartScan => {
+                    log::info!("User requested scan (queued while Bluetooth off)");
+                    auto_addr = None;
+                    user_disconnected = true;
+                    attempts = 0;
+                    needs_rescan = false;
+                    bond_reject_streak = 0;
+                    log::info!("Starting BLE scan");
+                    let _ = tx.send(BleEvent::Scanning).await;
+                    if let Err(e) = do_scan(&adapter, &tx).await {
+                        log::error!("Scan error: {e}");
+                        let _ = tx.send(BleEvent::Error(format!("Scan error: {e}"))).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // If we should auto-reconnect, do so after backoff
         if let (Some(addr), false) = (auto_addr, user_disconnected) {
             // Pause the entire reconnect state machine while Bluetooth is off.
@@ -487,9 +602,10 @@ async fn ble_task(
                 attempts = 0;
                 bond_reject_streak = 0;
                 // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
-                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false, &mut pending_cmds).await {
                     return;
                 }
+                continue;
             }
 
             if attempts > 0 {
@@ -505,9 +621,10 @@ async fn ble_task(
                         attempts = 0;
                         bond_reject_streak = 0;
                         // Don't emit BluetoothReady — the Reconnecting event below handles the UI.
-                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false, &mut pending_cmds).await {
                             return;
                         }
+                        continue;
                     }
                     ReconnectWait::Disconnect => {
                         log::info!("User cancelled reconnect");
@@ -515,6 +632,7 @@ async fn ble_task(
                         user_disconnected = true;
                         attempts = 0;
                         needs_rescan = false;
+                        bond_reject_streak = 0;
                         let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
                         continue;
                     }
@@ -524,6 +642,7 @@ async fn ble_task(
                         user_disconnected = true;
                         attempts = 0;
                         needs_rescan = false;
+                        bond_reject_streak = 0;
                         let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
                         continue;
                     }
@@ -537,6 +656,7 @@ async fn ble_task(
                         attempts = 0;
                         needs_rescan = false;
                         user_disconnected = false;
+                        bond_reject_streak = 0;
                         continue;
                     }
                 }
@@ -547,9 +667,10 @@ async fn ble_task(
             if !adapter.is_powered().await.unwrap_or(true) {
                 attempts = 0;
                 bond_reject_streak = 0;
-                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false).await {
+                if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, false, &mut pending_cmds).await {
                     return;
                 }
+                continue;
             }
 
             // BlueZ evicts device D-Bus objects after repeated failures. Re-scan now (after
@@ -566,7 +687,7 @@ async fn ble_task(
             let _ = tx.send(BleEvent::Reconnecting { attempt: attempts + 1, delay_secs: 0 }).await;
 
             // Attempt connection
-            match do_connect(&adapter, addr, &tx, &mut rx, &call_action_tx).await {
+            match do_connect(&adapter, system_bus.as_ref(), addr, &tx, &mut rx, &call_action_tx).await {
                 Ok(DisconnectReason::UserRequested) => {
                     log::info!("Disconnected by user request");
                     auto_addr = None;
@@ -636,12 +757,13 @@ async fn ble_task(
                         if err.contains("not present or removed") {
                             needs_rescan = true;
                         }
-                        // ponytail: BlueZ GATT cache poisoning — remove stale device object
-                        // so the next scan+connect gets a fresh service discovery.
+                        // Removing the BlueZ device object also deletes the bond.
+                        // Never do that automatically on a noisy GATT failure — it
+                        // turns a transient connection issue into a re-pair prompt.
                         if err.contains("No characteristics found") {
-                            log::info!("Removing stale device object for {addr} to clear GATT cache");
-                            let _ = adapter.remove_device(addr).await;
-                            needs_rescan = true;
+                            log::warn!(
+                                "No characteristics found for {addr}; keeping stored bond and retrying"
+                            );
                         }
                     }
                 }
@@ -657,9 +779,10 @@ async fn ble_task(
                 match evt {
                     Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))) => {
                         log::warn!("Bluetooth turned off while idle");
-                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true).await {
+                        if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true, &mut pending_cmds).await {
                             return;
                         }
+                        continue;
                     }
                     Some(_) => {}
                     None => {
@@ -672,16 +795,15 @@ async fn ble_task(
                 match cmd {
                     Some(BleCommand::StartScan) => {
                         if !adapter.is_powered().await.unwrap_or(true) {
-                            if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true).await {
+                            if !wait_for_bluetooth_on(&adapter, &tx, &mut rx, true, &mut pending_cmds).await {
                                 return;
                             }
-                        } else {
-                            log::info!("Starting BLE scan");
-                            let _ = tx.send(BleEvent::Scanning).await;
-                            if let Err(e) = do_scan(&adapter, &tx).await {
-                                log::error!("Scan error: {e}");
-                                let _ = tx.send(BleEvent::Error(format!("Scan error: {e}"))).await;
-                            }
+                        }
+                        log::info!("Starting BLE scan");
+                        let _ = tx.send(BleEvent::Scanning).await;
+                        if let Err(e) = do_scan(&adapter, &tx).await {
+                            log::error!("Scan error: {e}");
+                            let _ = tx.send(BleEvent::Error(format!("Scan error: {e}"))).await;
                         }
                     }
                     Some(BleCommand::Connect(addr)) => {
@@ -690,6 +812,7 @@ async fn ble_task(
                         attempts = 0;
                         needs_rescan = false;
                         user_disconnected = false;
+                        bond_reject_streak = 0;
                     }
                     Some(BleCommand::Shutdown) => {
                         log::info!("BLE task received shutdown");
@@ -721,14 +844,38 @@ impl std::fmt::Display for BondRejectedError {
 
 impl std::error::Error for BondRejectedError {}
 
-/// BlueZ errors raised when the watch rejects the stored LTK during encryption
-/// (HCI "PIN or Key Missing" / authentication failure). In that case the only
-/// recovery is to remove the stale phone-side bond and pair again.
-fn is_bond_failure(err: &str) -> bool {
-    err.contains("le-connection-abort-by-local")
-        || err.contains("PIN or Key Missing")
-        || err.contains("Authentication Failure")
-        || err.contains("authentication failure")
+/// BlueZ errors that explicitly identify a missing/rejected bond key.
+///
+/// Deliberately excludes `le-connection-abort-by-local`: BlueZ uses that
+/// generic error for connect timeouts, out-of-range attempts and link loss as
+/// well as encryption failures, so it is not proof that the bond is stale.
+fn is_explicit_bond_failure(err: &str) -> bool {
+    let err = err.to_ascii_lowercase();
+    err.contains("key missing")
+        || err.contains("key-missing")
+        || err.contains("authentication fail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_explicit_bond_failure;
+
+    #[test]
+    fn generic_le_abort_is_not_a_bond_failure() {
+        assert!(!is_explicit_bond_failure("le-connection-abort-by-local"));
+    }
+
+    #[test]
+    fn explicit_key_and_auth_errors_are_bond_failures() {
+        assert!(is_explicit_bond_failure("le-connection-key-missing"));
+        assert!(is_explicit_bond_failure("br-connection-key-missing"));
+        assert!(is_explicit_bond_failure(
+            "Connection failed: PIN or Key Missing"
+        ));
+        assert!(is_explicit_bond_failure(
+            "Connection failed: Authentication Failure"
+        ));
+    }
 }
 
 async fn device_is_paired(adapter: &Adapter, addr: Address) -> bool {
@@ -794,6 +941,7 @@ async fn do_scan(adapter: &Adapter, tx: &mpsc::Sender<BleEvent>) -> Result<()> {
 
 async fn do_connect(
     adapter: &Adapter,
+    system_bus: Option<&zbus::Connection>,
     addr: Address,
     tx: &mpsc::Sender<BleEvent>,
     rx: &mut mpsc::Receiver<BleCommand>,
@@ -807,21 +955,29 @@ async fn do_connect(
 
     // InfiniTime needs a bonded (encrypted) link to reconnect reliably; an
     // unbonded GATT connection drops out. Pair first if we have no bond —
-    // this drives the passkey prompt via our agent.
-    if !device.is_paired().await.unwrap_or(false) {
-        log::info!("Not bonded to {addr} — starting secure pairing");
-        device.pair().await.context("pairing failed")?;
-        let _ = device.set_trusted(true).await;
-        log::info!("Bonded with {addr}");
+    // this drives the passkey prompt via our agent. Treat a failed property
+    // read as an error rather than "not paired": a transient D-Bus error must
+    // never start a re-pair.
+    match device.is_paired().await {
+        Ok(true) => {}
+        Ok(false) => {
+            log::info!("Not bonded to {addr} — starting secure pairing");
+            device.pair().await.context("pairing failed")?;
+            let _ = device.set_trusted(true).await;
+            log::info!("Bonded with {addr}");
+        }
+        Err(e) => return Err(anyhow!("Failed to read pairing state for {addr}: {e}")),
     }
 
     log::info!("Initiating connection to {addr} (timeout {}s)", CONNECT_TIMEOUT_SECS);
 
-    // Track Connected property changes while connecting: stale-bond failures
-    // briefly establish a link before encryption is rejected, whereas an
-    // out-of-range attempt never reports Connected=true.
+    // Track Connected property changes and BlueZ's Disconnected reason while
+    // connecting: A rejected bond establishes a link and then disconnects with
+    // Reason.Authentication, whereas an out-of-range attempt never connects.
     let mut prop_stream = device.events().await?;
+    let mut disconnect_stream = watch_device_disconnected(system_bus, adapter.name(), addr).await;
     let mut saw_connected = false;
+    let mut auth_failure = false;
     let mut prop_stream_closed = false;
 
     // Connect with timeout, cancellable by Disconnect/Shutdown commands.
@@ -850,20 +1006,29 @@ async fn do_connect(
                     None => adapter_events_closed = true,
                 }
             }
+            msg = next_bluez_signal(&mut disconnect_stream) => {
+                match msg {
+                    Some(msg) => note_disconnected_signal(&msg, addr, &mut auth_failure),
+                    None => disconnect_stream = None,
+                }
+            }
             Some(cmd) = rx.recv() => {
                 match cmd {
                     BleCommand::Disconnect => {
                         log::info!("User cancelled connection attempt to {addr}");
+                        let _ = device.disconnect().await;
                         let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
                         return Ok(DisconnectReason::UserRequested);
                     }
                     BleCommand::StartScan => {
                         log::info!("User requested scan, aborting connection attempt to {addr}");
+                        let _ = device.disconnect().await;
                         let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
                         return Ok(DisconnectReason::UserRequested);
                     }
                     BleCommand::Shutdown => {
                         log::info!("Shutdown during connection attempt to {addr}");
+                        let _ = device.disconnect().await;
                         return Ok(DisconnectReason::Shutdown);
                     }
                     _ => {} // other commands are ignored while connecting
@@ -874,38 +1039,69 @@ async fn do_connect(
     match connect_result {
         Err(_) => {
             log::warn!("Connection to {addr} timed out after {}s", CONNECT_TIMEOUT_SECS);
+            // Dropping the D-Bus future does not cancel BlueZ's Connect call.
+            // Disconnect cancels a pending Connect and prevents it from
+            // lingering into the next reconnect attempt.
+            let _ = device.disconnect().await;
             return Err(anyhow!("Connection timed out"));
         }
         Ok(Err(e)) => {
             log::warn!("Connection to {addr} failed: {e}");
             let msg = e.to_string();
-            if !saw_connected && !prop_stream_closed {
-                // The PropertiesChanged signal can race the Connect error reply.
-                loop {
-                    match timeout(Duration::from_millis(100), prop_stream.next()).await {
-                        Ok(Some(bluer::DeviceEvent::PropertyChanged(
-                            bluer::DeviceProperty::Connected(true)
-                        ))) => {
-                            saw_connected = true;
+            // Property/disconnect signals can race the Connect error reply.
+            let drain_until = tokio::time::Instant::now() + Duration::from_millis(150);
+            loop {
+                let remaining = drain_until.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = sleep(remaining) => break,
+                    evt = prop_stream.next(), if !prop_stream_closed => {
+                        match evt {
+                            Some(bluer::DeviceEvent::PropertyChanged(
+                                bluer::DeviceProperty::Connected(true)
+                            )) => saw_connected = true,
+                            Some(_) => {}
+                            None => prop_stream_closed = true,
                         }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => break,
+                    }
+                    msg = next_bluez_signal(&mut disconnect_stream) => {
+                        match msg {
+                            Some(msg) => note_disconnected_signal(&msg, addr, &mut auth_failure),
+                            None => disconnect_stream = None,
+                        }
                     }
                 }
             }
-            if saw_connected && is_bond_failure(&msg) {
+            let explicit = is_explicit_bond_failure(&msg);
+            if auth_failure || (saw_connected && explicit) {
                 return Err(BondRejectedError(format!("Connection failed: {e}")).into());
+            }
+            if saw_connected && msg.contains("le-connection-abort-by-local") {
+                log::warn!(
+                    "Connection to {addr} dropped after link-up ({msg}) without an authentication-failure reason — not clearing the bond"
+                );
             }
             return Err(anyhow!("Connection failed: {e}"));
         }
         Ok(Ok(())) => {
             log::info!("TCP/ACL link established to {addr}");
+            drop(disconnect_stream);
         }
     }
 
     log::debug!("Waiting for GATT service resolution on {addr}");
     // Discover characteristics
-    let chars = discover_characteristics(&device).await?;
+    let chars = match discover_characteristics(&device).await {
+        Ok(c) => c,
+        Err(e) => {
+            // Don't leave a half-established connection behind for the next
+            // reconnect attempt.
+            let _ = device.disconnect().await;
+            return Err(e);
+        }
+    };
     log::info!(
         "Discovered {} GATT characteristics on {addr}",
         chars.len()
