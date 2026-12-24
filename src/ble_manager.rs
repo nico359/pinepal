@@ -297,6 +297,47 @@ enum ReconnectWait {
     Shutdown,
 }
 
+/// Why a connection/discovery session ended or was stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// The user cancelled or disconnected, or requested a scan.
+    UserCancelled,
+    UserRequestedScan,
+    UserDisconnected,
+    /// The user picked a different device.
+    SwitchingDevice,
+    /// Pairing was cancelled, rejected, or failed.
+    PairingFailed,
+    /// The watch dropped the link or the link disappeared.
+    WatchDisconnected,
+    ConnectionLost,
+    BluetoothUnavailable,
+}
+
+impl std::fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::UserCancelled => "User cancelled",
+            Self::UserRequestedScan => "User requested scan",
+            Self::UserDisconnected => "User disconnected",
+            Self::SwitchingDevice => "Switching device",
+            Self::PairingFailed => "Pairing failed or cancelled",
+            Self::WatchDisconnected => "Watch disconnected",
+            Self::ConnectionLost => "Connection lost",
+            Self::BluetoothUnavailable => "Bluetooth unavailable",
+        };
+        f.write_str(text)
+    }
+}
+
+/// Status/progress of a firmware flash operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirmwareUpdateStatus {
+    Flashing,
+    Rebooting,
+    Failed(String),
+}
+
 /// Events sent from BLE manager to the UI.
 #[derive(Debug, Clone)]
 pub enum BleEvent {
@@ -312,7 +353,7 @@ pub enum BleEvent {
     },
     FirmwareVersion(String),
     Disconnected {
-        reason: String,
+        reason: DisconnectReason,
     },
     BatteryLevel(u8),
     HeartRate(u8),
@@ -327,8 +368,8 @@ pub enum BleEvent {
     MediaPlayerEvent(MediaPlayerEvent),
     /// 0..=100 progress of an in-progress firmware flash.
     FirmwareUpdateProgress(u8),
-    /// Human-readable firmware update status ("flashing", "rebooting", "failed: ...").
-    FirmwareUpdateStatus(String),
+    /// Firmware update stage/status.
+    FirmwareUpdateStatus(FirmwareUpdateStatus),
     /// The watch is displaying a 6-digit pairing code; the UI should prompt for it.
     PasskeyRequested,
 }
@@ -570,7 +611,7 @@ async fn ble_task(
                         needs_rescan = false;
                         bond_reject_streak = 0;
                         let _ = tx
-                            .send(BleEvent::Disconnected { reason: "User cancelled".into() })
+                            .send(BleEvent::Disconnected { reason: DisconnectReason::UserCancelled })
                             .await;
                     }
                 }
@@ -633,7 +674,7 @@ async fn ble_task(
                         attempts = 0;
                         needs_rescan = false;
                         bond_reject_streak = 0;
-                        let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
+                        let _ = tx.send(BleEvent::Disconnected { reason: DisconnectReason::UserCancelled }).await;
                         continue;
                     }
                     ReconnectWait::StartScan => {
@@ -643,7 +684,7 @@ async fn ble_task(
                         attempts = 0;
                         needs_rescan = false;
                         bond_reject_streak = 0;
-                        let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
+                        let _ = tx.send(BleEvent::Disconnected { reason: DisconnectReason::UserRequestedScan }).await;
                         continue;
                     }
                     ReconnectWait::Shutdown => {
@@ -688,23 +729,23 @@ async fn ble_task(
 
             // Attempt connection
             match do_connect(&adapter, system_bus.as_ref(), addr, &tx, &mut rx, &call_action_tx).await {
-                Ok(DisconnectReason::UserRequested) => {
+                Ok(ConnectExit::UserRequested) => {
                     log::info!("Disconnected by user request");
                     auto_addr = None;
                     user_disconnected = true;
                     attempts = 0;
                     bond_reject_streak = 0;
                 }
-                Ok(DisconnectReason::Shutdown) => {
+                Ok(ConnectExit::Shutdown) => {
                     log::info!("BLE task shutting down");
                     return;
                 }
-                Ok(DisconnectReason::BluetoothOff) => {
+                Ok(ConnectExit::BluetoothOff) => {
                     log::info!("Connection attempt paused: Bluetooth turned off");
                     attempts = 0;
                     bond_reject_streak = 0;
                 }
-                Ok(DisconnectReason::NewDevice(new_addr)) => {
+                Ok(ConnectExit::NewDevice(new_addr)) => {
                     log::info!("Switching to new device {new_addr}");
                     auto_addr = Some(new_addr);
                     attempts = 0;
@@ -714,7 +755,7 @@ async fn ble_task(
                 Err(e) => {
                     let err = e.to_string();
                     log::warn!("Connection attempt {} failed: {e}", attempts + 1);
-                    if err.contains("pairing failed") {
+                    if e.downcast_ref::<PairingFailedError>().is_some() {
                         // Pairing failed or was cancelled — don't silently fall
                         // through to an unbonded connection (unreliable on
                         // InfiniTime, and looks like pairing succeeded). Stop
@@ -725,7 +766,7 @@ async fn ble_task(
                         attempts = 0;
                         bond_reject_streak = 0;
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "Pairing failed or cancelled".into(),
+                            reason: DisconnectReason::PairingFailed,
                         }).await;
                     } else if e.downcast_ref::<BondRejectedError>().is_some()
                         && device_is_paired(&adapter, addr).await
@@ -760,7 +801,7 @@ async fn ble_task(
                         // Removing the BlueZ device object also deletes the bond.
                         // Never do that automatically on a noisy GATT failure — it
                         // turns a transient connection issue into a re-pair prompt.
-                        if err.contains("No characteristics found") {
+                        if e.downcast_ref::<NoCharacteristicsError>().is_some() {
                             log::warn!(
                                 "No characteristics found for {addr}; keeping stored bond and retrying"
                             );
@@ -829,6 +870,28 @@ async fn ble_task(
     }
 }
 
+#[derive(Debug)]
+struct PairingFailedError;
+
+impl std::fmt::Display for PairingFailedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pairing failed or cancelled")
+    }
+}
+
+impl std::error::Error for PairingFailedError {}
+
+#[derive(Debug)]
+struct NoCharacteristicsError;
+
+impl std::fmt::Display for NoCharacteristicsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No characteristics found")
+    }
+}
+
+impl std::error::Error for NoCharacteristicsError {}
+
 /// Indicates that a connection was actually established and then failed with a
 /// BlueZ error that can mean the watch rejected the stored LTK. This is separate
 /// from a plain `le-connection-abort-by-local`, which BlueZ also returns when no
@@ -891,7 +954,7 @@ fn reconnect_delay(attempts: u32) -> u64 {
         .min(MAX_DELAY_SECS)
 }
 
-enum DisconnectReason {
+enum ConnectExit {
     UserRequested,
     Shutdown,
     BluetoothOff,
@@ -946,7 +1009,7 @@ async fn do_connect(
     tx: &mpsc::Sender<BleEvent>,
     rx: &mut mpsc::Receiver<BleCommand>,
     call_action_tx: &mpsc::Sender<CallAction>,
-) -> Result<DisconnectReason> {
+) -> Result<ConnectExit> {
     let device = adapter.device(addr)?;
 
     // Subscribe to adapter events early so we detect BT being turned off.
@@ -962,7 +1025,10 @@ async fn do_connect(
         Ok(true) => {}
         Ok(false) => {
             log::info!("Not bonded to {addr} — starting secure pairing");
-            device.pair().await.context("pairing failed")?;
+            if let Err(e) = device.pair().await {
+                log::warn!("Pairing with {addr} failed: {e}");
+                return Err(PairingFailedError.into());
+            }
             let _ = device.set_trusted(true).await;
             log::info!("Bonded with {addr}");
         }
@@ -1000,7 +1066,7 @@ async fn do_connect(
                     Some(AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))) => {
                         log::warn!("Bluetooth turned off while connecting to {addr}");
                         let _ = tx.send(BleEvent::BluetoothOff).await;
-                        return Ok(DisconnectReason::BluetoothOff);
+                        return Ok(ConnectExit::BluetoothOff);
                     }
                     Some(_) => {}
                     None => adapter_events_closed = true,
@@ -1017,19 +1083,19 @@ async fn do_connect(
                     BleCommand::Disconnect => {
                         log::info!("User cancelled connection attempt to {addr}");
                         let _ = device.disconnect().await;
-                        let _ = tx.send(BleEvent::Disconnected { reason: "User cancelled".into() }).await;
-                        return Ok(DisconnectReason::UserRequested);
+                        let _ = tx.send(BleEvent::Disconnected { reason: DisconnectReason::UserCancelled }).await;
+                        return Ok(ConnectExit::UserRequested);
                     }
                     BleCommand::StartScan => {
                         log::info!("User requested scan, aborting connection attempt to {addr}");
                         let _ = device.disconnect().await;
-                        let _ = tx.send(BleEvent::Disconnected { reason: "User requested scan".into() }).await;
-                        return Ok(DisconnectReason::UserRequested);
+                        let _ = tx.send(BleEvent::Disconnected { reason: DisconnectReason::UserRequestedScan }).await;
+                        return Ok(ConnectExit::UserRequested);
                     }
                     BleCommand::Shutdown => {
                         log::info!("Shutdown during connection attempt to {addr}");
                         let _ = device.disconnect().await;
-                        return Ok(DisconnectReason::Shutdown);
+                        return Ok(ConnectExit::Shutdown);
                     }
                     _ => {} // other commands are ignored while connecting
                 }
@@ -1213,7 +1279,7 @@ async fn do_connect(
                 if !device.is_connected().await.unwrap_or(false) {
                     log::warn!("Device {addr} no longer connected (health poll)");
                     let _ = tx.send(BleEvent::Disconnected {
-                        reason: "Watch disconnected".into(),
+                        reason: DisconnectReason::WatchDisconnected,
                     }).await;
                     return Err(anyhow!("Device disconnected"));
                 }
@@ -1259,7 +1325,7 @@ async fn do_connect(
                     )) => {
                         log::warn!("Device {addr} reported Connected=false via property stream");
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "Watch disconnected".into(),
+                            reason: DisconnectReason::WatchDisconnected,
                         }).await;
                         return Err(anyhow!("Device disconnected"));
                     }
@@ -1269,7 +1335,7 @@ async fn do_connect(
                     None => {
                         log::warn!("Property event stream for {addr} ended unexpectedly");
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "Connection lost".into(),
+                            reason: DisconnectReason::ConnectionLost,
                         }).await;
                         return Err(anyhow!("Property stream ended"));
                     }
@@ -1281,17 +1347,17 @@ async fn do_connect(
                         log::info!("User requested disconnect from {addr}");
                         let _ = device.disconnect().await;
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "User disconnected".into(),
+                            reason: DisconnectReason::UserDisconnected,
                         }).await;
-                        return Ok(DisconnectReason::UserRequested);
+                        return Ok(ConnectExit::UserRequested);
                     }
                     BleCommand::Connect(new_addr) => {
                         log::info!("Switching device from {addr} to {new_addr}");
                         let _ = device.disconnect().await;
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "Switching device".into(),
+                            reason: DisconnectReason::SwitchingDevice,
                         }).await;
-                        return Ok(DisconnectReason::NewDevice(new_addr));
+                        return Ok(ConnectExit::NewDevice(new_addr));
                     }
                     BleCommand::SendNotification { title, body } => {
                         log::debug!("Sending alert: '{title}'");
@@ -1371,7 +1437,7 @@ async fn do_connect(
                     BleCommand::Shutdown => {
                         log::info!("Shutdown requested while connected to {addr}");
                         let _ = device.disconnect().await;
-                        return Ok(DisconnectReason::Shutdown);
+                        return Ok(ConnectExit::Shutdown);
                     }
                     _ => {}
                 }
@@ -1386,7 +1452,7 @@ async fn do_connect(
                     None => {
                         log::warn!("Adapter event stream ended while connected to {addr}");
                         let _ = tx.send(BleEvent::Disconnected {
-                            reason: "Bluetooth unavailable".into(),
+                            reason: DisconnectReason::BluetoothUnavailable,
                         }).await;
                         return Err(anyhow!("Adapter event stream ended"));
                     }
@@ -1440,7 +1506,7 @@ async fn discover_characteristics(
     }
 
     if map.is_empty() {
-        return Err(anyhow!("No characteristics found"));
+        return Err(NoCharacteristicsError.into());
     }
     Ok(map)
 }
@@ -1498,14 +1564,18 @@ async fn install_firmware(
     package: crate::updater::DfuPackage,
 ) {
     let (Some(cp), Some(pkt)) = (chars.get(&CHR_DFU_CONTROL_POINT), chars.get(&CHR_DFU_PACKET)) else {
-        let _ = tx.send(BleEvent::FirmwareUpdateStatus("failed: watch has no DFU service".into())).await;
+        let _ = tx
+            .send(BleEvent::FirmwareUpdateStatus(FirmwareUpdateStatus::Failed(
+                "watch has no DFU service".into(),
+            )))
+            .await;
         return;
     };
     if let Some(level) = battery {
         if level < MIN_DFU_BATTERY {
             let _ = tx
-                .send(BleEvent::FirmwareUpdateStatus(format!(
-                    "failed: battery {level}% too low (need {MIN_DFU_BATTERY}%)"
+                .send(BleEvent::FirmwareUpdateStatus(FirmwareUpdateStatus::Failed(
+                    format!("battery {level}% too low (need {MIN_DFU_BATTERY}%)"),
                 )))
                 .await;
             return;
@@ -1513,7 +1583,9 @@ async fn install_firmware(
     }
 
     log::info!("Starting firmware flash to version {}", package.version);
-    let _ = tx.send(BleEvent::FirmwareUpdateStatus("flashing".into())).await;
+    let _ = tx
+        .send(BleEvent::FirmwareUpdateStatus(FirmwareUpdateStatus::Flashing))
+        .await;
 
     let result = crate::dfu::run_dfu(cp, pkt, &package.bin, &package.dat, |p| {
         let _ = tx.try_send(BleEvent::FirmwareUpdateProgress(p));
@@ -1523,11 +1595,17 @@ async fn install_firmware(
     match result {
         Ok(()) => {
             log::info!("Firmware flashed; watch is rebooting");
-            let _ = tx.send(BleEvent::FirmwareUpdateStatus("rebooting".into())).await;
+            let _ = tx
+                .send(BleEvent::FirmwareUpdateStatus(FirmwareUpdateStatus::Rebooting))
+                .await;
         }
         Err(e) => {
             log::warn!("Firmware flash failed: {e:#}");
-            let _ = tx.send(BleEvent::FirmwareUpdateStatus(format!("failed: {e}"))).await;
+            let _ = tx
+                .send(BleEvent::FirmwareUpdateStatus(FirmwareUpdateStatus::Failed(
+                    e.to_string(),
+                )))
+                .await;
         }
     }
 }

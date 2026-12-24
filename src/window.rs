@@ -9,7 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::ble_manager::{BleCommand, BleEvent, BleHandle, MediaPlayerEvent};
+use crate::ble_manager::{
+    BleCommand, BleEvent, BleHandle, DisconnectReason, FirmwareUpdateStatus, MediaPlayerEvent,
+};
 use crate::dashboard_page::PinepalDashboardPage;
 use crate::devices_page::PinepalDevicesPage;
 use crate::mpris;
@@ -267,20 +269,25 @@ impl PinepalWindow {
             }
             BleEvent::Disconnected { reason } => {
                 log::info!("Disconnected: {reason}");
-                if reason.starts_with("Pairing failed") {
-                    // The BLE manager stopped auto-reconnecting — go back to
-                    // discovery (starts a fresh scan) and tell the user.
-                    self.show_devices();
-                    imp.devices_page.set_ready();
-                    imp.toast_overlay
-                        .add_toast(adw::Toast::new(&gettext("Pairing failed or cancelled.")));
-                // Only start a new scan for user-initiated disconnects.  For an
-                // unexpected loss of connection the BLE manager's own reconnect
-                // loop is already running — sending StartScan here would cancel it.
-                } else if reason.starts_with("User") || reason.starts_with("Switching") {
-                    self.show_devices();
-                } else {
-                    self.show_devices_no_scan();
+                match reason {
+                    DisconnectReason::PairingFailed => {
+                        // The BLE manager stopped auto-reconnecting — go back to
+                        // discovery (starts a fresh scan) and tell the user.
+                        self.show_devices();
+                        imp.devices_page.set_ready();
+                        imp.toast_overlay
+                            .add_toast(adw::Toast::new(&gettext("Pairing failed or cancelled.")));
+                    }
+                    // Only start a new scan for user-initiated disconnects.  For an
+                    // unexpected loss of connection the BLE manager's own reconnect
+                    // loop is already running — sending StartScan here would cancel it.
+                    DisconnectReason::UserCancelled
+                    | DisconnectReason::UserRequestedScan
+                    | DisconnectReason::UserDisconnected
+                    | DisconnectReason::SwitchingDevice => self.show_devices(),
+                    DisconnectReason::WatchDisconnected
+                    | DisconnectReason::ConnectionLost
+                    | DisconnectReason::BluetoothUnavailable => self.show_devices_no_scan(),
                 }
             }
             BleEvent::BatteryLevel(level) => {
@@ -352,14 +359,15 @@ impl PinepalWindow {
             }
             BleEvent::FirmwareUpdateStatus(status) => {
                 if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                    let label = match status.as_str() {
-                        "flashing" => "Updating… 0%".to_string(),
-                        "rebooting" => "Rebooting…".to_string(),
-                        s if s.starts_with("failed") => format!("Update failed ({s})"),
-                        s => s.to_string(),
+                    let (label, sensitive) = match status {
+                        FirmwareUpdateStatus::Flashing => ("Updating… 0%".to_string(), false),
+                        FirmwareUpdateStatus::Rebooting => ("Rebooting…".to_string(), false),
+                        FirmwareUpdateStatus::Failed(msg) => {
+                            (format!("Update failed ({msg})"), true)
+                        }
                     };
                     dash.set_update_button_label(&label);
-                    dash.set_update_button_sensitive(status.starts_with("failed"));
+                    dash.set_update_button_sensitive(sensitive);
                 }
             }
             BleEvent::PasskeyRequested => {
