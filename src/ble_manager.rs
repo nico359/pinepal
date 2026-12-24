@@ -1199,7 +1199,9 @@ async fn do_connect(
     // Poll the link directly too — BlueZ property-change events aren't always
     // delivered, and missing a disconnect would wedge us "connected" (writes
     // start failing with Not connected while the dashboard looks fine).
-    let mut health = tokio::time::interval(Duration::from_secs(3));
+    // Fallback only (BlueZ property events are normally immediate); keep this
+    // gentle so background operation doesn't wake the CPU every few seconds.
+    let mut health = tokio::time::interval(Duration::from_secs(10));
     health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     log::info!("Connected and streaming data from {addr}");

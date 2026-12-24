@@ -7,7 +7,6 @@ use gtk::{gio, glib};
 use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use crate::ble_manager::{self, BleCommand, BleEvent, BleHandle};
 use crate::config::VERSION;
@@ -206,37 +205,43 @@ impl PinepalApplication {
         *imp.service_event_rx.borrow_mut() = Some(event_rx);
 
         // Drain BLE events in the background, tracking connected state so
-        // the window can show the dashboard immediately on takeover.
-        // The timer stops itself once the event_rx is taken by the window.
+        // the window can show the dashboard immediately on takeover. This is
+        // event-driven (no periodic wakeups) and exits once the receiver is
+        // taken over by the window.
         let app_weak = self.downgrade();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let Some(app) = app_weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let imp = app.imp();
-            let mut rx_opt = imp.service_event_rx.borrow_mut();
-            match *rx_opt {
-                None => glib::ControlFlow::Break, // taken by window — stop timer
-                Some(ref mut rx) => {
-                    while let Ok(event) = rx.try_recv() {
-                        match event {
-                            BleEvent::Connected { ref firmware, .. } => {
-                                *imp.service_connected_fw.borrow_mut() = Some(firmware.clone());
-                            }
-                            BleEvent::Disconnected { .. } => {
-                                *imp.service_connected_fw.borrow_mut() = None;
-                            }
-                            BleEvent::PasskeyRequested => {
-                                // No window to show the prompt — fail pairing
-                                // fast instead of blocking on BlueZ's timeout.
-                                if let Some(ref ble) = *imp.service_ble.borrow() {
-                                    ble.cancel_passkey();
-                                }
-                            }
-                            _ => {}
+        glib::spawn_future_local(async move {
+            loop {
+                let event = std::future::poll_fn(|cx| {
+                    let Some(app) = app_weak.upgrade() else {
+                        return std::task::Poll::Ready(None);
+                    };
+                    let imp = app.imp();
+                    let mut rx_opt = imp.service_event_rx.borrow_mut();
+                    match rx_opt.as_mut() {
+                        Some(rx) => rx.poll_recv(cx),
+                        None => std::task::Poll::Ready(None),
+                    }
+                })
+                .await;
+                let Some(event) = event else { break };
+
+                let Some(app) = app_weak.upgrade() else { break };
+                let imp = app.imp();
+                match event {
+                    BleEvent::Connected { ref firmware, .. } => {
+                        *imp.service_connected_fw.borrow_mut() = Some(firmware.clone());
+                    }
+                    BleEvent::Disconnected { .. } => {
+                        *imp.service_connected_fw.borrow_mut() = None;
+                    }
+                    BleEvent::PasskeyRequested => {
+                        // No window to show the prompt — fail pairing
+                        // fast instead of blocking on BlueZ's timeout.
+                        if let Some(ref ble) = *imp.service_ble.borrow() {
+                            ble.cancel_passkey();
                         }
                     }
-                    glib::ControlFlow::Continue
+                    _ => {}
                 }
             }
         });

@@ -57,12 +57,9 @@ mod imp {
         pub mp_event_tx: RefCell<Option<tokio::sync::mpsc::Sender<MediaPlayerEvent>>>,
         pub mpris_watcher: RefCell<Option<tokio::task::JoinHandle<()>>>,
         pub mpris_control: RefCell<Option<tokio::task::JoinHandle<()>>>,
-        pub mpris_action_rx: RefCell<Option<tokio::sync::mpsc::Receiver<mpris::PlayersListEvent>>>,
         pub weather_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
         pub weather_tx: RefCell<Option<tokio::sync::mpsc::Sender<WeatherUiEvent>>>,
-        pub weather_rx: RefCell<Option<tokio::sync::mpsc::Receiver<WeatherUiEvent>>>,
         pub update_tx: RefCell<Option<tokio::sync::mpsc::Sender<UpdateUiEvent>>>,
-        pub update_rx: RefCell<Option<tokio::sync::mpsc::Receiver<UpdateUiEvent>>>,
     }
 
     impl Default for PinepalWindow {
@@ -80,12 +77,9 @@ mod imp {
                 mp_event_tx: RefCell::new(None),
                 mpris_watcher: RefCell::new(None),
                 mpris_control: RefCell::new(None),
-                mpris_action_rx: RefCell::new(None),
                 weather_task: RefCell::new(None),
                 weather_tx: RefCell::new(None),
-                weather_rx: RefCell::new(None),
                 update_tx: RefCell::new(None),
-                update_rx: RefCell::new(None),
             }
         }
     }
@@ -214,50 +208,14 @@ impl PinepalWindow {
             }
         }
 
-        // Poll BLE events and MPRIS actions on glib main loop
+        // Dispatch BLE events as they arrive instead of polling at 20 Hz.
+        // Keeping a strong window reference preserves background-mode operation
+        // while the hidden window still needs to process connection events.
         let window = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-            while let Ok(event) = event_rx.try_recv() {
+        glib::spawn_future_local(async move {
+            while let Some(event) = event_rx.recv().await {
                 window.handle_ble_event(event);
             }
-            // Poll MPRIS player list changes
-            let imp = window.imp();
-            if let Some(ref mut rx) = *imp.mpris_action_rx.borrow_mut() {
-                while let Ok(action) = rx.try_recv() {
-                    window.handle_mpris_action(action);
-                }
-            }
-            // Poll weather fetch results
-            let mut resolved_location = None;
-            if let Some(ref mut rx) = *imp.weather_rx.borrow_mut() {
-                while let Ok(event) = rx.try_recv() {
-                    match event {
-                        WeatherUiEvent::Updated(summary) => {
-                            if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                                dash.set_weather(&summary);
-                            }
-                        }
-                        WeatherUiEvent::Error(msg) => {
-                            if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                                dash.set_weather(&format!("Error: {msg}"));
-                            }
-                        }
-                        WeatherUiEvent::LocationResolved(loc) => resolved_location = Some(loc),
-                    }
-                }
-            }
-            if let Some(loc) = resolved_location {
-                let settings = gio::Settings::new("io.github.nico359.pinepal");
-                let _ = settings.set_string("weather-location", &format_saved_location(&loc));
-                window.start_weather_refresh(loc);
-            }
-            // Poll firmware update-check results
-            if let Some(ref mut rx) = *imp.update_rx.borrow_mut() {
-                while let Ok(event) = rx.try_recv() {
-                    window.handle_update_event(event);
-                }
-            }
-            glib::ControlFlow::Continue
         });
     }
 
@@ -440,8 +398,14 @@ impl PinepalWindow {
         imp.mp_event_tx.replace(Some(mp_event_tx));
 
         // Channel for MPRIS player add/remove events (tokio -> glib)
-        let (mpris_tx, mpris_rx) = tokio::sync::mpsc::channel::<mpris::PlayersListEvent>(32);
-        imp.mpris_action_rx.replace(Some(mpris_rx));
+        let (mpris_tx, mut mpris_rx) = tokio::sync::mpsc::channel::<mpris::PlayersListEvent>(32);
+        let mpris_window = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Some(event) = mpris_rx.recv().await {
+                let Some(window) = mpris_window.upgrade() else { break };
+                window.handle_mpris_action(event);
+            }
+        });
 
         // Spawn MPRIS player watcher on tokio
         if let Some(ref rt) = *imp.tokio_rt.borrow() {
@@ -509,9 +473,15 @@ impl PinepalWindow {
         });
 
         // ---- Firmware update setup ----
-        let (update_tx, update_rx) = tokio::sync::mpsc::channel(4);
+        let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(4);
         imp.update_tx.replace(Some(update_tx));
-        imp.update_rx.replace(Some(update_rx));
+        let update_window = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Some(event) = update_rx.recv().await {
+                let Some(window) = update_window.upgrade() else { break };
+                window.handle_update_event(event);
+            }
+        });
 
         let window_for_update = self.clone();
         dashboard.connect_check_update(move || {
@@ -519,9 +489,32 @@ impl PinepalWindow {
         });
 
         // ---- Weather setup ----
-        let (weather_tx, weather_rx) = tokio::sync::mpsc::channel(4);
+        let (weather_tx, mut weather_rx) = tokio::sync::mpsc::channel(4);
         imp.weather_tx.replace(Some(weather_tx));
-        imp.weather_rx.replace(Some(weather_rx));
+        let weather_window = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Some(event) = weather_rx.recv().await {
+                let Some(window) = weather_window.upgrade() else { break };
+                let imp = window.imp();
+                match event {
+                    WeatherUiEvent::Updated(summary) => {
+                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
+                            dash.set_weather(&summary);
+                        }
+                    }
+                    WeatherUiEvent::Error(msg) => {
+                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
+                            dash.set_weather(&format!("Error: {msg}"));
+                        }
+                    }
+                    WeatherUiEvent::LocationResolved(loc) => {
+                        let settings = gio::Settings::new("io.github.nico359.pinepal");
+                        let _ = settings.set_string("weather-location", &format_saved_location(&loc));
+                        window.start_weather_refresh(loc);
+                    }
+                }
+            }
+        });
 
         let window_for_weather = self.clone();
         dashboard.connect_weather_activated(move || {
@@ -667,7 +660,6 @@ impl PinepalWindow {
             log::debug!("MPRIS player watcher stopped");
         }
         self.imp().mp_event_tx.replace(None);
-        self.imp().mpris_action_rx.replace(None);
     }
 
     fn show_devices(&self) {
@@ -676,9 +668,7 @@ impl PinepalWindow {
         let imp = self.imp();
         imp.dashboard_page.replace(None);
         imp.weather_tx.replace(None);
-        imp.weather_rx.replace(None);
         imp.update_tx.replace(None);
-        imp.update_rx.replace(None);
         imp.back_button.set_visible(false);
         imp.navigation_view.pop_to_tag("devices");
         imp.devices_page.clear_devices();
@@ -698,9 +688,7 @@ impl PinepalWindow {
         let imp = self.imp();
         imp.dashboard_page.replace(None);
         imp.weather_tx.replace(None);
-        imp.weather_rx.replace(None);
         imp.update_tx.replace(None);
-        imp.update_rx.replace(None);
         imp.back_button.set_visible(false);
         imp.navigation_view.pop_to_tag("devices");
         imp.devices_page.clear_devices();
