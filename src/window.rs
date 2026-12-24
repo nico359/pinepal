@@ -2,7 +2,6 @@
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use futures::StreamExt;
 use gettextrs::gettext;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
@@ -14,31 +13,17 @@ use crate::ble_manager::{
 };
 use crate::dashboard_page::PinepalDashboardPage;
 use crate::devices_page::PinepalDevicesPage;
-use crate::mpris;
 use crate::step_db::StepDb;
-use crate::updater::{self, LatestRelease};
-use crate::weather::{self, Location, WeatherData};
+use crate::weather::{Location, WeatherData};
 use bluer::Address;
+use self::update::UpdateUiEvent;
+use self::weather::WeatherUiEvent;
 
-/// Firmware update-check results delivered back to the glib main loop.
-pub enum UpdateUiEvent {
-    Available(LatestRelease),
-    UpToDate,
-    Error(String),
-}
-
-/// Weather results delivered from the tokio task back to the glib main loop.
-pub enum WeatherUiEvent {
-    Updated(String),
-    Fetched { location: Location, data: WeatherData },
-    Error(String),
-    /// A geocode succeeded; the glib thread should (re)start the refresh loop
-    /// (it owns the !Send GTK/BLE handles, so this can't be done from tokio).
-    LocationResolved(Location),
-}
+mod media;
+mod update;
+mod weather;
 
 const STEP_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
-const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 mod imp {
     use super::*;
@@ -443,151 +428,9 @@ impl PinepalWindow {
             }
         });
 
-        // ---- MPRIS media player setup ----
-
-        // Channel for forwarding watch media events to MPRIS control session
-        let (mp_event_tx, _mp_event_rx) = tokio::sync::mpsc::channel::<MediaPlayerEvent>(32);
-        imp.mp_event_tx.replace(Some(mp_event_tx));
-
-        // Channel for MPRIS player add/remove events (tokio -> glib)
-        let (mpris_tx, mut mpris_rx) = tokio::sync::mpsc::channel::<mpris::PlayersListEvent>(32);
-        let mpris_window = self.downgrade();
-        glib::spawn_future_local(async move {
-            while let Some(event) = mpris_rx.recv().await {
-                let Some(window) = mpris_window.upgrade() else { break };
-                window.handle_mpris_action(event);
-            }
-        });
-
-        // Spawn MPRIS player watcher on tokio
-        if let Some(ref rt) = *imp.tokio_rt.borrow() {
-            let watcher = rt.spawn(async move {
-                let conn = match zbus::Connection::session().await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log::error!("MPRIS: failed to connect to session bus: {e}");
-                        return;
-                    }
-                };
-                let stream = match mpris::get_players_stream(&conn).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::error!("MPRIS: failed to get player stream: {e}");
-                        return;
-                    }
-                };
-                tokio::pin!(stream);
-                while let Some(event) = stream.next().await {
-                    if mpris_tx.send(event).await.is_err() {
-                        break; // channel closed
-                    }
-                }
-            });
-            imp.mpris_watcher.replace(Some(watcher));
-        }
-
-        // When user selects a player in the dropdown, start a control session
-        let ble_for_mp = imp.ble_handle.borrow().clone();
-        let window_for_mp = self.clone();
-        dashboard.connect_media_player_selected(move |index| {
-            let rt_handle = window_for_mp.imp().tokio_rt.borrow().clone();
-            if let (Some(ref rt), Some(ble)) = (rt_handle, ble_for_mp.clone()) {
-                let player_names = window_for_mp.imp()
-                    .dashboard_page.borrow().as_ref()
-                    .and_then(|d| {
-                        let names = d.imp().player_names.borrow();
-                        names.string(index as u32).map(|s| s.to_string())
-                    });
-
-                // Cancel previous control session
-                window_for_mp.abort_control_session();
-
-                if let Some(player_name) = player_names {
-                    // Create a new channel for this control session
-                    let (new_tx, new_rx) = tokio::sync::mpsc::channel::<MediaPlayerEvent>(32);
-                    window_for_mp.imp().mp_event_tx.replace(Some(new_tx));
-
-                    let task = rt.spawn(async move {
-                        let conn = match zbus::Connection::session().await {
-                            Ok(c) => c,
-                            Err(e) => {
-                                log::error!("MPRIS control: session bus error: {e}");
-                                return;
-                            }
-                        };
-                        if let Err(e) = mpris::run_control_session(&conn, &player_name, ble, new_rx).await {
-                            log::error!("MPRIS control session error: {e}");
-                        }
-                    });
-                    window_for_mp.imp().mpris_control.replace(Some(task));
-                }
-            }
-        });
-
-        // ---- Firmware update setup ----
-        let (update_tx, mut update_rx) = tokio::sync::mpsc::channel(4);
-        imp.update_tx.replace(Some(update_tx));
-        let update_window = self.downgrade();
-        glib::spawn_future_local(async move {
-            while let Some(event) = update_rx.recv().await {
-                let Some(window) = update_window.upgrade() else { break };
-                window.handle_update_event(event);
-            }
-        });
-
-        let window_for_update = self.clone();
-        dashboard.connect_check_update(move || {
-            window_for_update.check_for_update();
-        });
-
-        // ---- Weather setup ----
-        let (weather_tx, mut weather_rx) = tokio::sync::mpsc::channel(4);
-        imp.weather_tx.replace(Some(weather_tx));
-        let weather_window = self.downgrade();
-        glib::spawn_future_local(async move {
-            while let Some(event) = weather_rx.recv().await {
-                let Some(window) = weather_window.upgrade() else { break };
-                let imp = window.imp();
-                match event {
-                    WeatherUiEvent::Updated(summary) => {
-                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                            dash.set_weather(&summary);
-                        }
-                    }
-                    WeatherUiEvent::Fetched { location, data } => {
-                        let summary = data.summary();
-                        *imp.weather_cache.borrow_mut() =
-                            Some((location, Instant::now(), data));
-                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                            dash.set_weather(&summary);
-                        }
-                    }
-                    WeatherUiEvent::Error(msg) => {
-                        if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                            dash.set_weather(&format!("Error: {msg}"));
-                        }
-                    }
-                    WeatherUiEvent::LocationResolved(loc) => {
-                        let settings = gio::Settings::new("io.github.nico359.pinepal");
-                        let _ = settings.set_string("weather-location", &format_saved_location(&loc));
-                        window.start_weather_refresh(loc);
-                    }
-                }
-            }
-        });
-
-        let window_for_weather = self.clone();
-        dashboard.connect_weather_activated(move || {
-            window_for_weather.show_weather_dialog();
-        });
-
-        // Resume pushing weather for the last saved location, if any.
-        let settings = gio::Settings::new("io.github.nico359.pinepal");
-        let saved = settings.string("weather-location");
-        if let Some(loc) = parse_saved_location(&saved) {
-            dashboard.set_weather(&format!("Loading weather for {}…", loc.name));
-            self.start_weather_refresh(loc);
-        }
+        media::setup(self, &dashboard);
+        update::setup(self, &dashboard);
+        weather::setup(self, &dashboard);
 
         imp.dashboard_page.replace(Some(dashboard.clone()));
 
@@ -600,132 +443,10 @@ impl PinepalWindow {
         imp.back_button.set_visible(true);
     }
 
-    fn abort_control_session(&self) {
-        if let Some(handle) = self.imp().mpris_control.borrow_mut().take() {
-            handle.abort();
-            log::debug!("MPRIS control session aborted");
-        }
-    }
-
-    fn handle_mpris_action(&self, action: mpris::PlayersListEvent) {
-        if let Some(ref dash) = *self.imp().dashboard_page.borrow() {
-            match action {
-                mpris::PlayersListEvent::PlayerAdded(name) => dash.add_media_player(&name),
-                mpris::PlayersListEvent::PlayerRemoved(name) => dash.remove_media_player(&name),
-            }
-        }
-    }
-
-    /// Check GitHub for a newer InfiniTime release than the connected watch's.
-    fn check_for_update(&self) {
-        let imp = self.imp();
-        let Some(rt) = imp.tokio_rt.borrow().clone() else { return };
-        let Some(tx) = imp.update_tx.borrow().clone() else { return };
-        let Some(current) = imp.dashboard_page.borrow().as_ref().map(|d| d.firmware_version()) else { return };
-        if let Some(ref dash) = *imp.dashboard_page.borrow() {
-            dash.set_update_button_sensitive(false);
-            dash.set_update_button_label("Checking…");
-        }
-        rt.spawn(async move {
-            match updater::fetch_latest().await {
-                Ok(release) => {
-                    if updater::is_newer(&release.version, &current) {
-                        let _ = tx.send(UpdateUiEvent::Available(release)).await;
-                    } else {
-                        let _ = tx.send(UpdateUiEvent::UpToDate).await;
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Firmware check failed: {e:#}");
-                    let _ = tx.send(UpdateUiEvent::Error(e.to_string())).await;
-                }
-            }
-        });
-    }
-
-    fn handle_update_event(&self, event: UpdateUiEvent) {
-        let imp = self.imp();
-        match event {
-            UpdateUiEvent::Available(release) => {
-                if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                    dash.set_update_button_label("Check for Update");
-                    dash.set_update_button_sensitive(true);
-                }
-                self.show_update_dialog(release);
-            }
-            UpdateUiEvent::UpToDate => {
-                if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                    dash.set_update_button_label("Up to Date");
-                    dash.set_update_button_sensitive(true);
-                }
-            }
-            UpdateUiEvent::Error(msg) => {
-                log::warn!("Firmware check error: {msg}");
-                if let Some(ref dash) = *imp.dashboard_page.borrow() {
-                    dash.set_update_button_label("Check Failed");
-                    dash.set_update_button_sensitive(true);
-                }
-            }
-        }
-    }
-
-    fn show_update_dialog(&self, release: LatestRelease) {
-        let dialog = adw::AlertDialog::builder()
-            .heading("Firmware Update Available")
-            .body(format!(
-                "InfiniTime {} is available. Keep the watch nearby and charged during the update.",
-                release.version
-            ))
-            .build();
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("install", "Install");
-        dialog.set_response_appearance("install", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("install"));
-        dialog.set_close_response("cancel");
-
-        let window = self.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response == "install" {
-                window.start_firmware_update(release.clone());
-            }
-        });
-        dialog.present(Some(self));
-    }
-
-    /// Download the DFU package and hand it to the BLE manager to flash.
-    fn start_firmware_update(&self, release: LatestRelease) {
-        let imp = self.imp();
-        let Some(rt) = imp.tokio_rt.borrow().clone() else { return };
-        let Some(ble) = imp.ble_handle.borrow().clone() else { return };
-        let Some(tx) = imp.update_tx.borrow().clone() else { return };
-        if let Some(ref dash) = *imp.dashboard_page.borrow() {
-            dash.set_update_button_sensitive(false);
-            dash.set_update_button_label("Downloading…");
-        }
-        rt.spawn(async move {
-            match updater::download_package(&release).await {
-                Ok(package) => ble.send(BleCommand::InstallFirmware(package)),
-                Err(e) => {
-                    log::warn!("Firmware download failed: {e:#}");
-                    let _ = tx.send(UpdateUiEvent::Error(e.to_string())).await;
-                }
-            }
-        });
-    }
-
-    fn stop_mpris_tasks(&self) {
-        self.abort_control_session();
-        if let Some(handle) = self.imp().mpris_watcher.borrow_mut().take() {
-            handle.abort();
-            log::debug!("MPRIS player watcher stopped");
-        }
-        self.imp().mp_event_tx.replace(None);
-    }
-
     fn show_devices(&self) {
         self.flush_steps();
-        self.stop_mpris_tasks();
-        self.stop_weather_task();
+        media::stop(self);
+        weather::stop(self);
         let imp = self.imp();
         imp.dashboard_page.replace(None);
         imp.weather_tx.replace(None);
@@ -745,8 +466,8 @@ impl PinepalWindow {
     /// reconnect loop is already running and must not be interrupted.
     fn show_devices_no_scan(&self) {
         self.flush_steps();
-        self.stop_mpris_tasks();
-        self.stop_weather_task();
+        media::stop(self);
+        weather::stop(self);
         let imp = self.imp();
         imp.dashboard_page.replace(None);
         imp.weather_tx.replace(None);
@@ -805,131 +526,4 @@ impl PinepalWindow {
         });
         self.add_action(&action);
     }
-
-    /// Prompt for an address/city, then start pushing weather for it.
-    fn show_weather_dialog(&self) {
-        let entry = gtk::Entry::builder()
-            .placeholder_text("e.g. Berlin, Germany")
-            .activates_default(true)
-            .build();
-
-        let dialog = adw::AlertDialog::builder()
-            .heading("Weather Location")
-            .body("Location on this device isn't reliable - enter an address or city instead.")
-            .extra_child(&entry)
-            .build();
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("set", "Set");
-        dialog.set_response_appearance("set", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("set"));
-        dialog.set_close_response("cancel");
-
-        let window = self.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response != "set" {
-                return;
-            }
-            let query = entry.text().to_string();
-            if query.trim().is_empty() {
-                return;
-            }
-            window.geocode_and_start(query);
-        });
-        dialog.present(Some(self));
-    }
-
-    /// Resolve `query` to coordinates; the refresh loop is (re)started once the
-    /// result comes back on the glib thread (see the `LocationResolved` handler).
-    fn geocode_and_start(&self, query: String) {
-        let Some(rt) = self.imp().tokio_rt.borrow().clone() else { return };
-        let Some(tx) = self.imp().weather_tx.borrow().clone() else { return };
-        rt.spawn(async move {
-            match weather::geocode(&query).await {
-                Ok(loc) => {
-                    let _ = tx
-                        .send(WeatherUiEvent::Updated(format!("Loading weather for {}…", loc.name)))
-                        .await;
-                    let _ = tx.send(WeatherUiEvent::LocationResolved(loc)).await;
-                }
-                Err(e) => {
-                    log::warn!("Geocoding failed: {e:#}");
-                    let _ = tx.send(WeatherUiEvent::Error(format!("location not found: {e}"))).await;
-                }
-            }
-        });
-    }
-
-    /// Fetch weather for `loc`, push it to the watch, and repeat every 30
-    /// minutes for as long as this task runs (aborted on disconnect). Reopening
-    /// the dashboard reuses a fresh cached fetch instead of waking the network.
-    fn start_weather_refresh(&self, loc: Location) {
-        self.stop_weather_task();
-        let Some(rt) = self.imp().tokio_rt.borrow().clone() else { return };
-        let Some(ble) = self.imp().ble_handle.borrow().clone() else { return };
-        let Some(tx) = self.imp().weather_tx.borrow().clone() else { return };
-
-        let cached = self.imp().weather_cache.borrow().as_ref().and_then(
-            |(cached_loc, fetched_at, data)| {
-                if *cached_loc == loc && fetched_at.elapsed() < WEATHER_REFRESH_INTERVAL {
-                    Some((*fetched_at, data.clone()))
-                } else {
-                    None
-                }
-            },
-        );
-
-        let initial_delay = if let Some((fetched_at, data)) = cached {
-            ble.send(BleCommand::SendWeather(data.clone()));
-            let _ = tx.try_send(WeatherUiEvent::Updated(data.summary()));
-            WEATHER_REFRESH_INTERVAL.saturating_sub(fetched_at.elapsed())
-        } else {
-            Duration::ZERO
-        };
-
-        let task = rt.spawn(async move {
-            if !initial_delay.is_zero() {
-                tokio::time::sleep(initial_delay).await;
-            }
-            loop {
-                match weather::fetch(&loc).await {
-                    Ok(data) => {
-                        ble.send(BleCommand::SendWeather(data.clone()));
-                        let _ = tx
-                            .send(WeatherUiEvent::Fetched { location: loc.clone(), data })
-                            .await;
-                    }
-                    Err(e) => {
-                        log::warn!("Weather fetch failed: {e:#}");
-                        let _ = tx.send(WeatherUiEvent::Error(e.to_string())).await;
-                    }
-                }
-                tokio::time::sleep(WEATHER_REFRESH_INTERVAL).await;
-            }
-        });
-        self.imp().weather_task.replace(Some(task));
-    }
-
-    fn stop_weather_task(&self) {
-        if let Some(handle) = self.imp().weather_task.borrow_mut().take() {
-            handle.abort();
-            log::debug!("Weather refresh task stopped");
-        }
-    }
-}
-
-/// Format a location for storage as a single GSettings string.
-fn format_saved_location(loc: &Location) -> String {
-    format!("{}|{}|{}", loc.name, loc.lat, loc.lon)
-}
-
-/// Parse a location previously saved by `format_saved_location`.
-fn parse_saved_location(saved: &str) -> Option<Location> {
-    let mut parts = saved.splitn(3, '|');
-    let name = parts.next()?.to_string();
-    let lat: f64 = parts.next()?.parse().ok()?;
-    let lon: f64 = parts.next()?.parse().ok()?;
-    if name.is_empty() {
-        return None;
-    }
-    Some(Location { lat, lon, name })
 }
